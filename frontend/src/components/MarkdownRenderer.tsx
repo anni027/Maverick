@@ -1,29 +1,35 @@
-import React, { useState } from 'react';
-
-declare global {
-  interface Window {
-    katex?: {
-      renderToString: (tex: string, options?: { displayMode?: boolean; throwOnError?: boolean }) => string;
-    };
-  }
-}
+import React, { memo, useMemo, useState } from 'react';
+import katex from 'katex';
+import 'katex/dist/katex.min.css';
 
 interface MarkdownRendererProps {
   content: string;
+  /** Open-preview handler for html/svg/markdown fences (artifact viewer).
+   *  Absent = no preview buttons (e.g. inside the viewer itself). */
+  onOpenArtifact?: (a: { language: string; code: string; title: string }) => void;
+  /** While streaming, skip KaTeX (re-parsed per stream tick) and render raw
+   *  text; the settled render does full math once. */
+  streaming?: boolean;
 }
 
-export default function MarkdownRenderer({ content }: MarkdownRendererProps) {
+function MarkdownRenderer({ content, onOpenArtifact, streaming }: MarkdownRendererProps) {
+  // Parse once per content change: the parent re-renders ~10x/sec while
+  // streaming, and without this every tick re-parsed the full message.
+  const blocks = useMemo(() => parseBlocks(content), [content]);
   if (!content) return null;
-  const blocks = parseBlocks(content);
 
   return (
     <div className="markdown-body" style={{ lineHeight: 1.7, fontSize: '14.5px', color: 'var(--text)' }}>
       {blocks.map((block, idx) => (
-        <BlockView key={idx} block={block} />
+        <BlockView key={idx} block={block} onOpenArtifact={onOpenArtifact} streaming={streaming} />
       ))}
     </div>
   );
 }
+
+// Memoized: a transcript re-render only re-parses the bubbles whose
+// `content` actually changed (plus the streaming flag flip at settle).
+export default memo(MarkdownRenderer);
 
 // -----------------------------------------------------------------------------
 // Block Types & Parser
@@ -195,7 +201,7 @@ function parseBlocks(raw: string): Block[] {
 // Component Renderers
 // -----------------------------------------------------------------------------
 
-function BlockView({ block }: { block: Block }) {
+function BlockView({ block, onOpenArtifact, streaming }: { block: Block; onOpenArtifact?: (a: { language: string; code: string; title: string }) => void; streaming?: boolean }) {
   switch (block.type) {
     case 'heading': {
       const Tag = (`h${Math.min(block.level, 6)}` as keyof JSX.IntrinsicElements) || 'h4';
@@ -212,16 +218,16 @@ function BlockView({ block }: { block: Block }) {
             color: 'var(--text)',
           }}
         >
-          <InlineContent text={block.text} />
+          <InlineContent text={block.text} streaming={streaming} />
         </Tag>
       );
     }
 
     case 'code_block':
-      return <CodeBlock language={block.language} code={block.code} />;
+      return <CodeBlock language={block.language} code={block.code} onOpenArtifact={onOpenArtifact} />;
 
     case 'math_block':
-      return <MathBlock tex={block.tex} />;
+      return <MathBlock tex={block.tex} streaming={streaming} />;
 
     case 'blockquote':
       return (
@@ -229,14 +235,14 @@ function BlockView({ block }: { block: Block }) {
           style={{
             margin: '12px 0',
             padding: '10px 16px',
-            borderLeft: '3px solid var(--rosso)',
-            background: 'rgba(255,255,255,0.03)',
+            borderLeft: '3px solid var(--accent)',
+            background: 'transparent',
             borderRadius: '0 8px 8px 0',
             color: 'var(--text)',
             opacity: 0.95,
           }}
         >
-          <InlineContent text={block.text} />
+          <InlineContent text={block.text} streaming={streaming} />
         </blockquote>
       );
 
@@ -245,10 +251,10 @@ function BlockView({ block }: { block: Block }) {
         <div style={{ margin: '14px 0', overflowX: 'auto', borderRadius: '10px', border: '1px solid var(--line)' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13.5px', textAlign: 'left' }}>
             <thead>
-              <tr style={{ background: 'rgba(255,255,255,0.05)', borderBottom: '1px solid var(--line)' }}>
+              <tr style={{ background: 'transparent', borderBottom: '1px solid var(--line)' }}>
                 {block.headers.map((h, i) => (
                   <th key={i} style={{ padding: '10px 14px', fontWeight: 650, color: 'var(--text)' }}>
-                    <InlineContent text={h} />
+                    <InlineContent text={h} streaming={streaming} />
                   </th>
                 ))}
               </tr>
@@ -259,12 +265,12 @@ function BlockView({ block }: { block: Block }) {
                   key={ri}
                   style={{
                     borderBottom: ri === block.rows.length - 1 ? 'none' : '1px solid var(--line-2)',
-                    background: ri % 2 === 1 ? 'rgba(255,255,255,0.015)' : 'transparent',
+                    background: 'transparent',
                   }}
                 >
                   {row.map((cell, ci) => (
                     <td key={ci} style={{ padding: '9px 14px', color: 'var(--text)' }}>
-                      <InlineContent text={cell} />
+                      <InlineContent text={cell} streaming={streaming} />
                     </td>
                   ))}
                 </tr>
@@ -279,7 +285,7 @@ function BlockView({ block }: { block: Block }) {
         <ul style={{ margin: '8px 0', paddingLeft: '22px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
           {block.items.map((item, i) => (
             <li key={i} style={{ listStyleType: 'disc' }}>
-              <InlineContent text={item} />
+              <InlineContent text={item} streaming={streaming} />
             </li>
           ))}
         </ul>
@@ -290,7 +296,7 @@ function BlockView({ block }: { block: Block }) {
         <ol style={{ margin: '8px 0', paddingLeft: '22px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
           {block.items.map((item, i) => (
             <li key={i}>
-              <InlineContent text={item} />
+              <InlineContent text={item} streaming={streaming} />
             </li>
           ))}
         </ol>
@@ -302,7 +308,7 @@ function BlockView({ block }: { block: Block }) {
     case 'paragraph':
       return (
         <p style={{ margin: '8px 0', lineHeight: 1.7, color: 'var(--text)' }}>
-          <InlineContent text={block.text} />
+          <InlineContent text={block.text} streaming={streaming} />
         </p>
       );
 
@@ -315,7 +321,7 @@ function BlockView({ block }: { block: Block }) {
 // Code Block with Copy Button
 // -----------------------------------------------------------------------------
 
-function CodeBlock({ language, code }: { language: string; code: string }) {
+function CodeBlock({ language, code, onOpenArtifact }: { language: string; code: string; onOpenArtifact?: (a: { language: string; code: string; title: string }) => void }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -328,6 +334,16 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
     }
   };
 
+  // Artifact viewer: html/svg/markdown fences get an Open-preview button.
+  const previewLang = (() => {
+    const l = language.trim().toLowerCase();
+    if (l === 'html' || l === 'htm') return 'html';
+    if (l === 'svg') return 'svg';
+    if (l === 'markdown' || l === 'md') return 'markdown';
+    return null;
+  })();
+  const canPreview = previewLang !== null && !!onOpenArtifact;
+
   return (
     <div
       style={{
@@ -335,7 +351,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
         borderRadius: '12px',
         overflow: 'hidden',
         border: '1px solid var(--line)',
-        background: '#141414',
+        background: 'var(--code-surface)',
       }}
     >
       {/* Top bar */}
@@ -345,28 +361,53 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
           alignItems: 'center',
           justifyContent: 'space-between',
           padding: '8px 14px',
-          background: '#1A1A1A',
+          background: 'var(--code-head)',
           borderBottom: '1px solid var(--line)',
         }}
       >
         <span className="mono" style={{ fontSize: '11px', color: 'var(--muted)', textTransform: 'lowercase' }}>
           {language || 'code'}
         </span>
-        <button
-          onClick={handleCopy}
-          className="btn-ghost"
-          style={{
-            padding: '3px 8px',
-            fontSize: '11px',
-            borderRadius: '6px',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '5px',
-            color: copied ? '#22c55e' : 'var(--muted)',
-            cursor: 'pointer',
-          }}
-          aria-label="Copy code"
-        >
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+          {canPreview && (
+            <button
+              onClick={() => onOpenArtifact?.({ language: previewLang!, code, title: `${previewLang} snippet` })}
+              className="btn-ghost"
+              style={{
+                padding: '3px 8px',
+                fontSize: '11px',
+                borderRadius: '6px',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                color: 'var(--muted)',
+                cursor: 'pointer',
+              }}
+              aria-label="Open preview"
+              title="Open in artifact viewer"
+            >
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.3">
+                <path d="M1.5 6 C1.5 3.5 3.5 1.8 6 1.8 C8.5 1.8 10.5 3.5 10.5 6 C10.5 8.5 8.5 10.2 6 10.2 C3.5 10.2 1.5 8.5 1.5 6 Z" />
+                <circle cx="6" cy="6" r="1.6" />
+              </svg>
+              <span>Preview</span>
+            </button>
+          )}
+          <button
+            onClick={handleCopy}
+            className="btn-ghost"
+            style={{
+              padding: '3px 8px',
+              fontSize: '11px',
+              borderRadius: '6px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '5px',
+              color: copied ? 'var(--ok)' : 'var(--muted)',
+              cursor: 'pointer',
+            }}
+            aria-label="Copy code"
+          >
           {copied ? (
             <>
               <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6">
@@ -384,6 +425,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
             </>
           )}
         </button>
+        </span>
       </div>
 
       {/* Code contents */}
@@ -395,8 +437,8 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
           fontSize: '13px',
           lineHeight: 1.55,
           overflowX: 'auto',
-          color: '#E0E0E0',
-          background: '#111111',
+          color: 'var(--code-fg)',
+          background: 'var(--code-body)',
           fontFamily: 'JetBrains Mono, Menlo, Consolas, monospace',
         }}
       >
@@ -410,19 +452,26 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
 // Math Block ($$...$$)
 // -----------------------------------------------------------------------------
 
-function MathBlock({ tex }: { tex: string }) {
-  if (typeof window !== 'undefined' && window.katex) {
-    try {
-      const html = window.katex.renderToString(tex, { displayMode: true, throwOnError: false });
-      return (
-        <div
-          style={{ margin: '14px 0', padding: '12px 16px', overflowX: 'auto', textAlign: 'center' }}
-          dangerouslySetInnerHTML={{ __html: html }}
-        />
-      );
-    } catch {
-      // fallback below
-    }
+function MathBlock({ tex, streaming }: { tex: string; streaming?: boolean }) {
+  // While streaming the tex is usually incomplete (and re-parsed per tick):
+  // show it raw and render KaTeX once it settles.
+  if (streaming) {
+    return (
+      <div style={{ margin: '14px 0', padding: '12px 16px', overflowX: 'auto', textAlign: 'center', fontStyle: 'italic', color: 'var(--muted)' }}>
+        {tex}
+      </div>
+    );
+  }
+  try {
+    const html = katex.renderToString(tex, { displayMode: true, throwOnError: false, trust: false });
+    return (
+      <div
+        style={{ margin: '14px 0', padding: '12px 16px', overflowX: 'auto', textAlign: 'center' }}
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+    );
+  } catch {
+    // Malformed TeX falls through to the plaintext renderer below.
   }
 
   // Fallback math display
@@ -431,14 +480,14 @@ function MathBlock({ tex }: { tex: string }) {
       style={{
         margin: '14px 0',
         padding: '14px 20px',
-        background: 'rgba(255,255,255,0.03)',
+        background: 'transparent',
         border: '1px solid var(--line)',
         borderRadius: '10px',
         textAlign: 'center',
         fontFamily: 'KaTeX_Main, Cambria Math, Times New Roman, serif',
         fontSize: '16px',
         letterSpacing: '0.04em',
-        color: '#EAEAEA',
+        color: 'var(--code-fg-strong)',
         overflowX: 'auto',
       }}
     >
@@ -451,8 +500,11 @@ function MathBlock({ tex }: { tex: string }) {
 // Inline Markdown & Math Parser ($...$, `code`, **bold**, *italic*, [link](url))
 // -----------------------------------------------------------------------------
 
-function InlineContent({ text }: { text: string }) {
+function InlineContent({ text, streaming }: { text: string; streaming?: boolean }) {
   if (!text) return null;
+  // Raw text while streaming: inline KaTeX + tokenizing per tick is the
+  // hottest cost in a math-heavy reply; full parse happens on settle.
+  if (streaming) return <>{text}</>;
   const elements = parseInline(text);
   return <>{elements}</>;
 }
@@ -478,12 +530,12 @@ function parseInline(text: string): React.ReactNode[] {
           key={key}
           className="mono"
           style={{
-            background: 'rgba(255,255,255,0.08)',
-            border: '1px solid rgba(255,255,255,0.06)',
+            background: 'transparent',
+            border: '1px solid var(--line)',
             padding: '2px 5px',
             borderRadius: '5px',
             fontSize: '12.5px',
-            color: '#ff8a80',
+            color: 'var(--inline-code-fg)',
           }}
         >
           {token.slice(1, -1)}
@@ -492,26 +544,10 @@ function parseInline(text: string): React.ReactNode[] {
     } else if (token.startsWith('$') && token.endsWith('$') && token.length > 2) {
       // Inline math
       const mathTex = token.slice(1, -1);
-      if (typeof window !== 'undefined' && window.katex) {
-        try {
-          const html = window.katex.renderToString(mathTex, { displayMode: false, throwOnError: false });
-          parts.push(<span key={key} dangerouslySetInnerHTML={{ __html: html }} />);
-        } catch {
-          parts.push(
-            <span
-              key={key}
-              style={{
-                fontFamily: 'KaTeX_Main, Cambria Math, Times New Roman, serif',
-                fontStyle: 'italic',
-                padding: '0 3px',
-                color: '#EAEAEA',
-              }}
-            >
-              {formatFallbackMath(mathTex)}
-            </span>
-          );
-        }
-      } else {
+      try {
+        const html = katex.renderToString(mathTex, { displayMode: false, throwOnError: false, trust: false });
+        parts.push(<span key={key} dangerouslySetInnerHTML={{ __html: html }} />);
+      } catch {
         parts.push(
           <span
             key={key}
@@ -519,7 +555,7 @@ function parseInline(text: string): React.ReactNode[] {
               fontFamily: 'KaTeX_Main, Cambria Math, Times New Roman, serif',
               fontStyle: 'italic',
               padding: '0 3px',
-              color: '#EAEAEA',
+              color: 'var(--code-fg-strong)',
             }}
           >
             {formatFallbackMath(mathTex)}
@@ -541,14 +577,14 @@ function parseInline(text: string): React.ReactNode[] {
     } else if (token.startsWith('[') && token.includes('](')) {
       // Link
       const linkMatch = token.match(/\[([^\]]+)\]\(([^)]+)\)/);
-      if (linkMatch) {
+      if (linkMatch && isSafeHref(linkMatch[2])) {
         parts.push(
           <a
             key={key}
             href={linkMatch[2]}
             target="_blank"
             rel="noopener noreferrer"
-            style={{ color: '#60a5fa', textDecoration: 'underline', textUnderlineOffset: '3px' }}
+            style={{ color: 'var(--link)', textDecoration: 'underline', textUnderlineOffset: '3px' }}
           >
             {linkMatch[1]}
           </a>
@@ -567,6 +603,16 @@ function parseInline(text: string): React.ReactNode[] {
   }
 
   return parts;
+}
+
+/// Hrefs come from model/tool output — only allow schemes that can't execute
+/// or exfiltrate inside the webview (`javascript:`, `data:` etc. render as
+/// inert text).
+function isSafeHref(raw: string): boolean {
+  // Browsers ignore whitespace/control chars inside URLs — normalize first.
+  const href = raw.replace(/[\s\u0000-\u001f]/g, '').toLowerCase();
+  if (href.startsWith('/') || href.startsWith('#') || href.startsWith('.')) return true;
+  return /^(https?:|mailto:|tel:)/.test(href);
 }
 
 // -----------------------------------------------------------------------------

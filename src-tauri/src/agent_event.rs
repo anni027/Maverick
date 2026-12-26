@@ -12,12 +12,114 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 pub enum AgentEvent {
-    TurnStarted { turn: u32 },
-    AssistantText { text: String },
-    ToolCallStarted { name: String, args: String },
-    ToolCallCompleted { name: String, output: String },
+    TurnStarted {
+        turn: u32,
+    },
+    /// Emitted just before the provider is sampled for `turn`. The frontend
+    /// opens a collapsible "Thought for N seconds" block and appends the
+    /// [`AgentEvent::ThinkingStep`]s that follow until the turn resolves.
+    ThinkingStarted {
+        turn: u32,
+    },
+    /// One line of the visible reasoning timeline. The loop emits these as it
+    /// moves through the turn (build request → sample → parse calls), so the
+    /// UI always has something to show even when the provider does not stream
+    /// a native reasoning channel.
+    ThinkingStep {
+        turn: u32,
+        text: String,
+    },
+    AssistantText {
+        text: String,
+    },
+    ToolCallStarted {
+        name: String,
+        args: String,
+    },
+    ToolCallCompleted {
+        name: String,
+        output: String,
+    },
     TurnCompleted,
-    Error { message: String },
+    /// Emitted once per `send_user_message` when the turn budget is nearly
+    /// exhausted (`remaining` = turns left before the forced wrap-up). The
+    /// frontend may ignore this; it is informational.
+    BudgetWarning {
+        remaining: u32,
+    },
+    /// Emitted by the segmented runner when an auto-continued segment starts
+    /// (`segment` ≥ 2). `max_segments` is the runner's hard cap. Informational.
+    SegmentBoundary {
+        segment: u32,
+        max_segments: u32,
+    },
+    /// Per-turn token telemetry (§5.6-B): emitted after every provider turn
+    /// that reports usage. Cumulative totals live in the usage snapshot.
+    UsageUpdated {
+        segment: u32,
+        turn: u32,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+        /// Cumulative prompt tokens served from the provider prefix cache.
+        cached_prompt_tokens: u64,
+        /// Cumulative share of prompt tokens served from cache (0..=100).
+        cache_hit_percent: f64,
+        cost_usd: f64,
+    },
+    /// Once per run when accumulated tokens cross 80% of the configured
+    /// token budget (`max_segments × max_turns × avg_tokens_per_turn`).
+    SpendWarning {
+        percent_used: u32,
+        total_tokens: u64,
+        budget_tokens: u64,
+    },
+    /// The run was cancelled via `cancel_message` before completing.
+    Cancelled {
+        segment: u32,
+    },
+    /// The per-message spend cap tripped at a segment boundary: the run
+    /// stopped gracefully (not an error bail). Mid-segment trips still bail
+    /// as a backstop (see `run_segment`).
+    SpendCapReached {
+        spent_usd: f64,
+        cap_usd: f64,
+    },
+    Error {
+        message: String,
+    },
+    /// The loop is asking the user clarifying questions (`ask_user` tool,
+    /// one batched call). The frontend steps through them; the answers arrive
+    /// via the `answer_question` command and re-enter as the tool result.
+    QuestionAsked {
+        id: String,
+        questions: Vec<PendingQuestion>,
+    },
+}
+
+/// One selectable answer to an `ask_user` question.
+#[derive(Debug, Clone, Serialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// A question awaiting a user answer: the `QuestionAsked` payload and the
+/// `get_pending_questions` row shape.
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingQuestion {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    pub allow_custom: bool,
+}
+
+/// One batched `ask_user` call awaiting answers: `get_pending_questions`
+/// row shape (the run waits on the whole batch at once).
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingBatch {
+    pub id: String,
+    pub questions: Vec<PendingQuestion>,
 }
 
 /// Anything that can receive [`AgentEvent`]s. Implemented by the demo printer,
@@ -35,13 +137,54 @@ impl AgentEventSink for PrintSink {
     async fn on_event(&self, event: AgentEvent) {
         match event {
             AgentEvent::TurnStarted { turn } => println!("[turn {turn}] started"),
+            AgentEvent::ThinkingStarted { turn } => println!("[thinking] turn {turn} started"),
+            AgentEvent::ThinkingStep { turn, text } => {
+                println!("[thinking] turn {turn}: {text}")
+            }
             AgentEvent::AssistantText { text } => println!("assistant: {text}"),
             AgentEvent::ToolCallStarted { name, args } => println!("tool> {name} {args}"),
             AgentEvent::ToolCallCompleted { name, output } => {
                 println!("tool< {name}: {output}")
             }
             AgentEvent::TurnCompleted => println!("[turn completed]"),
+            AgentEvent::BudgetWarning { remaining } => {
+                println!("[budget] {remaining} turns remaining before wrap-up")
+            }
+            AgentEvent::SegmentBoundary {
+                segment,
+                max_segments,
+            } => println!("[segment] starting {segment}/{max_segments}"),
+            AgentEvent::UsageUpdated {
+                segment,
+                turn,
+                total_tokens,
+                cost_usd,
+                ..
+            } => println!(
+                "[usage] seg {segment} turn {turn}: {total_tokens} tokens (${cost_usd:.4})"
+            ),
+            AgentEvent::SpendWarning {
+                percent_used,
+                total_tokens,
+                budget_tokens,
+            } => println!(
+                "[spend] {percent_used}% of token budget used ({total_tokens}/{budget_tokens})"
+            ),
+            AgentEvent::Cancelled { segment } => println!("[cancelled] segment {segment}"),
+            AgentEvent::SpendCapReached { spent_usd, cap_usd } => println!(
+                "[spend-cap] ${spent_usd:.4} used (cap ${cap_usd:.4}); stopping gracefully"
+            ),
             AgentEvent::Error { message } => println!("error: {message}"),
+            AgentEvent::QuestionAsked { id, questions } => {
+                let first = questions
+                    .first()
+                    .map(|q| q.question.as_str())
+                    .unwrap_or("?");
+                println!(
+                    "[question {id}] {} question(s), first: {first}",
+                    questions.len()
+                );
+            }
         }
     }
 }

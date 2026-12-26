@@ -4,124 +4,55 @@
 
 ## Visual World
 
-<<<<<<< HEAD
-Pure Minimalist ChatGPT. Distraction-free, monochrome clarity, generous whitespace, center-768 content column, collapsible thinking and code execution drawers. No loud neon, no arbitrary badges, no intrusive headers.
+Monochrome Frosted Workspace. A neutral gray-to-white canvas with soft white light, and floating **frosted-glass white** cards (translucent white + backdrop blur + hairline white borders + soft shadows). Strict black-and-white palette: black accents, white surfaces, no warm or colored tones. Assistant replies use an inverted black card with white text so code and prose stand apart from the frosted light surface.
 
 ## Palette
 
-### Dark Mode (Primary)
-- Main Background: `#212121`
-- Sidebar: `#171717`
-- Surfaces & Composer: `#2f2f2f`
-- Hover States: `#383838`
-- Subtle Dividers & Borders: `rgba(255, 255, 255, 0.08)` / `#303030`
-- Text Primary: `#ececec`
-- Text Muted: `#b4b4b4`
-- Text Faint: `#8e8e8e`
-- Accent / Submit: `#ffffff` (monochrome crisp contrast)
+### Light Mode (Primary)
+- Canvas: `#e9e9ec` with white/gray radial gradients
+- Frosted surface / cards: `rgba(255,255,255,0.55)` (chat), `rgba(255,255,255,0.62)` (sidebar/panel), `rgba(255,255,255,0.80)` (raised)
+- Hover: `rgba(255,255,255,0.95)`
+- Hairline borders: `rgba(0,0,0,0.08)` (inner) / `rgba(255,255,255,0.55)` (card edge)
+- Text: `#111113` / muted `#5f6065` / faint `#8e9096`
+- Accent: `#111113` (black), gradient `#1c1c1f → #000000`, on-accent `#ffffff`
+- Assistant bubble: `#101012` with `#f7f7f8` text
+- User bubble: `rgba(255,255,255,0.78)` frosted
 
-### Light Mode
-- Main Background: `#ffffff`
-- Sidebar: `#f9f9f9`
-- Surfaces & Composer: `#f4f4f4`
-- Hover States: `#ececec`
-- Subtle Dividers & Borders: `#e5e5e5`
-- Text Primary: `#0d0d0d`
-- Text Muted: `#707070`
-- Text Faint: `#9e9e9e`
-- Accent / Submit: `#000000`
+### Dark Mode (Black Glass)
+- Canvas: `#0b0b0d` with faint white radial light
+- Frosted surfaces: `rgba(255,255,255,0.05)` – `rgba(255,255,255,0.09)`
+- Borders: `rgba(255,255,255,0.10)` / `rgba(255,255,255,0.20)`
+- Text: `#f5f5f6` / muted `#a8aab2` / faint `#7d8089`
+- Accent: `#f5f5f6` (white), gradient `#ffffff → #d9d9de`, on-accent `#0b0b0d`
+- Assistant bubble: `#f2f2f4` with `#141416` text
+
+Status colors are desaturated (muted red/green) for legibility only.
 
 ## Typography
 
-- Body & Headings: `Inter`, system-ui, `-apple-system`, `BlinkMacSystemFont`, `sans-serif`. 15px / 1.7 line height for optimal conversational reading.
-- Code & Terminal: `JetBrains Mono`, `ui-monospace`, `SFMono-Regular`, `monospace`. 13px with clean syntax contrast.
+- Body & headings: `Inter`, system-ui, `-apple-system`, `BlinkMacSystemFont`, `sans-serif`.
+- Code & terminal: `JetBrains Mono`, `ui-monospace`, `SFMono-Regular`, `monospace`.
+- Display: 32px semibold, -0.03em tracking for the empty-state greeting.
 
 ## Materials & Elevation
 
-- Pure flat planes with 1px hairline borders (`rgba(255, 255, 255, 0.08)` or `#e5e5e5`).
-- Radii:
-  - Chat Bubble (User): `24px` (`rounded-3xl`)
-  - Floating Composer Dock: `26px` (`rounded-[26px]`)
-  - Tool Execution & Thinking Pills: `999px` (`rounded-full`) or `12px` (`rounded-xl`)
-  - Buttons / Dropdowns: `8px` / `999px`
-- Shadows: None on flat elements; subtle soft ambient diffusion on floating popups/dropdowns (`0 10px 25px -5px rgba(0, 0, 0, 0.3)`).
+- Frosted cards: 26px radius, `backdrop-filter: blur(22–26px) saturate(1.15)`, 1px white-tinted border, inner top highlight, soft neutral shadow.
+- Composer: 26px radius, frosted white, black circular send button.
+- Message bubbles: 22–26px radius; user frosted white, assistant solid black (light theme) / frosted white (dark theme).
+- Shadows: `0 24px 48px -32px rgba(0,0,0,0.35)` on cards; `0 12px 24px -16px rgba(0,0,0,0.40)` on accent actions.
 
-## Elements & Interaction (ChatGPT Specification)
+## Elements & Interaction
 
-1. **Reasoning Steps (o1/o3 style)**:
-   - Collapsed by default after completion: `✦ Thought for 12 seconds ▾`
-   - Subtle pulse during generation: `✦ Thinking...`
-   - Expands to a clean indented transcript with a muted left border (`border-l-2 border-white/10`).
-
-2. **Tool Calls & Command Execution (Code Interpreter style)**:
-   - Inline minimalist capsule: `[>_] Ran terminal cmd: <command> <duration> ✓ Done ▾`
-   - Collapsed once finished to avoid cluttering chat history.
-   - Expands into an ultra-clean terminal viewer with copy button and duration.
-
-3. **Floating Bottom Composer Dock**:
-   - Centered 768px pill floating above bottom edge.
-   - Multi-line textarea auto-expanding up to 200px.
-   - Circular submit button (crisp white circle with black arrow up `↑` in dark mode).
-
-4. **Sidebar Navigation**:
-   - Width 260px, `#171717`.
-   - Top: "New chat" button with subtle icon + text.
-   - History: Clean grouping by chronology ("Today", "Previous 7 days", "Previous 30 days").
-   - Hover reveals clean 3-dot menu for Rename and Delete.
-   - Bottom: Minimalist profile / settings row.
-
-5. **Header Bar**:
-   - 52px high, distraction-free.
-   - Left: Sidebar toggle icon.
-   - Center-left: Model selector pill (`Provider ▾`).
-   - Right: Clean Settings icon and New Chat icon.
-=======
-Minimal Ferrari × ChatGPT. ChatGPT's center-768 familiar, Ferrari's Rosso restraint. No marketing, no bento, no heavy carbon — just chat, whitespace, and one accent.
-
-## Palette
-
-- Bg #0A0A0A, Surface #111111, Panel #141414, Line #1E1E1E / #2A2A2A
-- Text #EDEDED, Muted #8A8A8A, Faint #5A5A5A
-- Rosso #E30613 (only for focus, primary, selection), Rosso-dim rgba(227,6,19,0.12)
-- Strategy: Restrained — 95% neutrals, 5% Rosso.
-
-## Typography
-
-- Body: Inter 400-600, 14px/1.7 for chat, 13px for UI, -0.02em for headings.
-- Mono: JetBrains Mono 400-500, 11px, for meta, tools, inputs.
-- No display serif, no Barlow heavy — minimal needs quiet type.
-
-## Materials & Elevation
-
-- No carbon weave, no gradients. Panel is 1px Line on Bg, radius 12px (chat) / 8px (inputs) / 999px (pills).
-- Button: 1px Line, 8px radius, hover #212121, active scale 0.98. Primary Rosso on text/Bg.
-- Input: Bg #0F0F0F, Line, 8-16px radius, focus Line-2.
-
-## Layout
-
-- Sidebar 260, Bg #0F0F0F, right 1px Line, top New Chat full-width text/Bg, history list 8px radius, bottom user.
-- Header 56, Bg Bg, bottom 1px Line, left toggle 36px, center Mark 22 + MAVERICK, model selector pill, tools count pill.
-- Main: centered 760 max, chat scroll, input dock bottom 1px top, 768 centered, 8px radius.
-
-## Iconography
-
-- Authored SVG only, stroke 1.3-1.6, 12-16px, consistent. No emoji, no Lucide default, no power-status badge.
+1. **Shell**: `.mv-shell` flex row with 14px gutters. Sidebar card, 56px frosted header, chat card, optional 300px workspace card.
+2. **Sidebar**: brand lockup, black "New chat" pill, quick nav (Workspace toggle, Settings), grouped history, footer identity card.
+3. **Header**: model/preset badge left, centered session title, workspace toggle + new chat + settings right.
+4. **Messages**: user bubble right with black avatar; assistant left with logo avatar and inverted black bubble.
+5. **Workspace panel**: session workspace path, breadcrumb navigation, folders-first file list with sizes.
+6. **Composer**: frosted pill with attachment chips, model/effort chips, plus menu, black circular send.
+7. **Settings**: floating frosted panel with black active tab pills.
 
 ## Motion
 
-- Single enter 0.5s ease, reduced-motion snaps.
-
-## States
-
-- Empty: 48px rounded logo, welcome, 4 example prompts as 12px radius panels, no mock.
-- Loading: 2px Rosso line shimmer, step mono, fallback 10s.
-- Tool: 12px radius panel with Rosso dot.
-
-## Responsive
-
-- Tauri 1200x800, sidebar collapses, header single line, mobile not primary.
-
-## Accessibility
-
-- Focus 1px Line-2, caret text, selection Rosso/white, scrollbar thin, WCAG AA on dark.
->>>>>>> 117c40dd1a8dd522105165e843dc400ec3f34dc3
+- Cards and menus ease in at 160–220ms.
+- Hover lift on accent actions; press scale 0.96–0.99.
+- All motion respects `prefers-reduced-motion`.

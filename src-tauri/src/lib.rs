@@ -1,6 +1,6 @@
 //! `maverick-backend` — the agent runtime for the Maverick chat-first automation app.
 //!
-//! This crate is the slice of `xai-grok` we reuse: a provider-agnostic
+//! This crate is the slice of the vendored agent runtime we reuse: a provider-agnostic
 //! [`AgentLoop`] that composes the vendored, ACP-free core crates
 //! (`xai-chat-state` for the conversation, `xai-grok-tools` for the tool
 //! runtime, `xai-grok-sampling-types` for the wire format) with a pluggable
@@ -9,25 +9,52 @@
 pub mod agent_event;
 pub mod agent_loop;
 pub mod commands;
+pub mod compaction;
 pub mod config;
 pub mod duckduckgo;
+pub mod email;
+pub mod links;
 pub mod mcp;
+pub mod memory;
+pub mod prompts;
+pub mod preview_server;
 pub mod providers;
+pub mod questions;
 pub mod session_store;
 pub mod skills;
+pub mod subagents;
 pub mod tools;
+pub mod usage;
+pub mod workspaces;
 
-pub use agent_event::{AgentEvent, AgentEventSink, PrintSink, TauriSink};
+pub use workspaces::WorkspaceStore;
+
+pub use agent_event::{AgentEvent, AgentEventSink, PendingBatch, PendingQuestion, PrintSink, QuestionOption, TauriSink};
 pub use agent_loop::AgentLoop;
 pub use commands::AppState;
-pub use config::{ConfigManager, ConfigSnapshot, McpServerConfig, MaverickConfig, UiConfig};
+pub use compaction::{
+    COMPACT_THRESHOLD_TOKENS, COMPACTION_SUMMARY_MARKER, CompactDecision, CompactPolicy,
+    TAIL_KEEP_ITEMS, build_checkpoint_history, build_checkpoint_history_with,
+    build_checkpoint_summary, should_compact, split_for_checkpoint,
+};
+pub use config::{
+    BudgetConfig, ConfigManager, ConfigSnapshot, ContextConfig, InteractionConfig, MaverickConfig,
+    McpServerConfig, MemoryConfig, MemoryScope, UiConfig, WorkspaceAccess,
+};
+pub use memory::{MemoryFileScope, MemoryStats, MemoryStore};
+pub use prompts::{AUTOMATION_BUDGET_REMINDER, AUTOMATION_SYSTEM_ADDENDUM};
 pub use providers::{
     Provider, ProviderCapabilities, ProviderConfig, ProviderInfo, ProviderInfoDto, ProviderKind,
     ProviderRegistry,
 };
 pub use session_store::{JsonlChatPersistence, SessionManager};
 pub use skills::{SkillDto, discover_skills};
+pub use subagents::{
+    SUBAGENT_BUDGET_TURNS, SUBAGENT_MAX_DEPTH, SUBAGENT_TOOL_NAME, SubagentArgs, SubagentTask,
+    parse_subagent_args, render_subagent_summary, subagent_tool_spec,
+};
 pub use tools::{add_mcp_server, build_chat_handle, build_tool_bridge};
+pub use usage::{UsageLedger, UsageSnapshot};
 pub use xai_grok_tools::bridge::ToolBridge;
 
 /// Headless demo: build the loop with a real provider + the real tool bridge,
@@ -36,7 +63,7 @@ pub use xai_grok_tools::bridge::ToolBridge;
 /// This proves the architecture end-to-end without a UI:
 /// chat store -> build_request -> provider -> push assistant ->
 /// execute tool calls via the real vendored tool runtime -> loop.
-/// Requires a configured provider (e.g. xAI/OpenAI) — fails gracefully if none set.
+/// Requires a configured provider (e.g. OpenAI) — fails gracefully if none set.
 pub async fn run_headless_demo() -> anyhow::Result<()> {
     let app_data = std::env::temp_dir().join("maverick-demo");
     let chat = crate::build_chat_handle("demo-session", Some(app_data))?;
@@ -45,32 +72,27 @@ pub async fn run_headless_demo() -> anyhow::Result<()> {
     let app_data_dir = std::env::temp_dir().join("maverick-app");
     let cfg = crate::config::MaverickConfig::load(&app_data_dir).unwrap_or_default();
     let (api_key, _base, _model) = (
-        cfg.api_key("openai")
-            .or_else(|| cfg.api_key("xai"))
-            .or_else(|| cfg.api_key("anthropic")),
+        cfg.api_key("openai").or_else(|| cfg.api_key("anthropic")),
         String::new(),
         String::new(),
     );
     let Some(key) = api_key else {
-        anyhow::bail!("No provider API key configured — set one in Settings (xAI/OpenAI/Anthropic) before running headless demo");
+        anyhow::bail!(
+            "No provider API key configured — set one in Settings (OpenAI/Anthropic) before running headless demo"
+        );
     };
-    // Prefer OpenAI if available, else xAI, else Anthropic — resolved above.
+    // Prefer OpenAI if available, else Anthropic — resolved above.
     let provider_id = if cfg.api_key("openai").is_some() {
         "openai"
-    } else if cfg.api_key("xai").is_some() {
-        "xai"
     } else {
         "anthropic"
     };
     let provider = crate::providers::create_provider(provider_id, Some(key), None, None, None)
         .ok_or_else(|| anyhow::anyhow!("Failed to create provider {provider_id}"))?;
-    let agent = crate::AgentLoop::new(chat, tools, provider);
+    let agent = crate::AgentLoop::new(chat, tools, provider).with_interactive(false);
     let sink: std::sync::Arc<dyn crate::AgentEventSink> = std::sync::Arc::new(crate::PrintSink);
     agent
-        .send_user_message(
-            "Introduce yourself by running a shell command.",
-            sink,
-        )
+        .send_user_message_auto("Introduce yourself by running a shell command.", sink)
         .await?;
     Ok(())
 }

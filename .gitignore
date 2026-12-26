@@ -1,27 +1,4 @@
 # Rust / Cargo
-<<<<<<< HEAD
-target/
-**/target/
-
-# Node / Frontend
-node_modules/
-**/node_modules/
-dist/
-**/dist/
-.vite/
-**/.vite/
-
-# Workspace & local state
-workspace/
-**/workspace/
-*.log
-maverick_test.txt
-
-# OS files
-.DS_Store
-Thumbs.db
-
-=======
 /target
 **/target
 
@@ -29,6 +6,7 @@ Thumbs.db
 node_modules
 dist
 .svelte-kit
+.vite/
 
 # Build artifacts we don't vendor in git
 *.zip
@@ -37,4 +15,12 @@ protoc_dist/
 # Local app data
 *.log
 .DS_Store
->>>>>>> 117c40dd1a8dd522105165e843dc400ec3f34dc3
+Thumbs.db
+workspace/
+**/workspace/
+maverick_test.txt
+.playwright-mcp/
+**/.playwright-mcp/
+
+# Local tool scratch (screenshots, captures)
+.freepi/

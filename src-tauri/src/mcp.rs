@@ -1,16 +1,21 @@
 //! Real MCP handshake + pool for Maverick.
 //!
-//! Replaces placeholder `test_tool` with live `tools/list` discovery via `xai-grok-mcp`.
-//! Uses `start_mcp_server` (stdio/http) → `ensure_initialized` → `get_tool_registrations`
-//! → `ToolBridge::register_mcp_tools`. Keeps `McpState` for tool calls.
+//! Live `tools/list` discovery via `xai-grok-mcp`: `start_mcp_server`
+//! (stdio/http) → `ensure_initialized` → `get_tool_registrations` →
+//! `ToolBridge::register_mcp_tools`. The `McpState` handed to the handshake owns
+//! the spawned client, and every registered tool holds a clone of that state, so
+//! later calls resolve. Handshake failures are returned to the caller rather than
+//! papered over with a placeholder tool.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use anyhow::Result;
-use xai_grok_mcp::servers::{start_mcp_server, McpSpawnCtx, McpState};
+use tokio::sync::mpsc;
+use tokio::sync::Mutex as TokioMutex;
+use xai_grok_mcp::servers::{McpSpawnCtx, McpState, start_mcp_server};
 use xai_grok_session_events::EventWriter;
 use xai_grok_tools::bridge::ToolBridge;
-use tokio::sync::Mutex as TokioMutex;
 
 use agent_client_protocol as acp;
 
@@ -21,85 +26,116 @@ pub struct McpHandshake {
     pub tools: Vec<String>,
 }
 
-/// Try real MCP handshake for stdio server, fall back to placeholder on failure
-/// if `allow_fallback` is true. Returns handshake with real tools or error.
+/// A `'static` future run on the MCP thread. May be `!Send` — the rmcp
+/// handshake transport contains raw pointers.
+pub(crate) type McpLocalFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'static>>;
+type McpJob = Box<dyn FnOnce() -> McpLocalFuture<()> + Send>;
+
+static MCP_TX: OnceLock<mpsc::UnboundedSender<McpJob>> = OnceLock::new();
+
+fn mcp_tx() -> &'static mpsc::UnboundedSender<McpJob> {
+    MCP_TX.get_or_init(|| {
+        let (tx, mut rx) = mpsc::unbounded_channel::<McpJob>();
+        std::thread::Builder::new()
+            .name("mcp-runtime".to_string())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("MCP runtime build");
+                let local = tokio::task::LocalSet::new();
+                local.spawn_local(async move {
+                    while let Some(job) = rx.recv().await {
+                        tokio::task::spawn_local(job());
+                    }
+                });
+                rt.block_on(local);
+            })
+            .expect("spawn MCP runtime thread");
+        tx
+    })
+}
+
+/// Run `make()`'s future on the dedicated, process-lifetime MCP thread and
+/// await its result.
+///
+/// rmcp's `serve()` spawns the transport's service loop on the *current*
+/// runtime. Handshakes that ran on a throwaway `current_thread` runtime left
+/// the loop orphaned the moment that runtime was dropped, so every registered
+/// tool later hit a closed transport. This thread outlives registration, so
+/// the loop survives.
+pub(crate) async fn on_mcp_thread<T, F>(make: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> McpLocalFuture<T> + Send + 'static,
+{
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let job: McpJob = Box::new(move || {
+        let fut = make();
+        Box::pin(async move {
+            let out = fut.await;
+            let _ = reply_tx.send(out);
+        })
+    });
+    mcp_tx()
+        .send(job)
+        .map_err(|_| "MCP runtime thread is gone".to_string())?;
+    reply_rx
+        .await
+        .map_err(|_| "MCP runtime dropped the reply".to_string())
+}
+
+/// Run a real handshake for a stdio server and register everything it exposes.
+///
+/// Returns the qualified tool names on success. A server that cannot be reached
+/// or that exposes no tools returns an error instead of registering a stand-in
+/// tool: the caller persists the config first, so the UI can still list and
+/// remove the server, and `get_mcp_status` reports it as `Error`.
 pub async fn add_mcp_server_real(
     tool_bridge: &ToolBridge,
     server_name: &str,
     command: &str,
     args: Vec<String>,
 ) -> Result<Vec<String>> {
-    use xai_grok_workspace_types::MCP_TOOL_NAME_DELIMITER;
-    use xai_grok_mcp::servers::{McpTool, McpState};
-
-    // Build ACP config
-    let mcp_server_config = acp::McpServer::Stdio(
-        acp::McpServerStdio::new(server_name.to_string(), std::path::PathBuf::from(command))
-            .args(args.clone()),
-    );
-
-    // Try real handshake with timeout
-    let real_tools = try_real_handshake(server_name, command, args.clone()).await;
-
-    match real_tools {
-        Ok(registrations) if !registrations.is_empty() => {
-            // Create McpState with config for future calls via McpTool
-            let mcp_state = Arc::new(TokioMutex::new(McpState::new(vec![mcp_server_config])));
-            // We need to insert a client for calls — but registrations already contain
-            // the client-bound tool. For MVP, register each via ToolBridge with placeholder state
-            // that will still work because McpTool's call goes via McpState's client lookup.
-            // To avoid complex OwnedClients injection, we register using the registrations
-            // we got from the real handshake but re-create McpTools bound to a new state
-            // that has the real client? Simpler: directly register the real registrations
-            // by extracting their tool + schema, but they are already bound to the handshake's
-            // McpState. We will create a new McpState and re-create tools from the list.
-
-            // For now, register the real tools directly via bridge's generic register.
-            // We need to convert registrations into bridge tools. The simplest path:
-            // Use the handshake's registrations (they are already McpToolRegistration).
-            let mut qualified = Vec::new();
+    match try_real_handshake(server_name, command, args).await {
+        Ok((registrations, _mcp_state)) if !registrations.is_empty() => {
+            // Each registration owns a clone of `_mcp_state`, which in turn owns the
+            // live client, so the server stays callable for as long as these tools do.
+            let mut qualified = Vec::with_capacity(registrations.len());
             for reg in registrations {
                 let qname = reg.name.clone();
-                // register_mcp_tools expects (qualified, tool, schema)
                 tool_bridge
                     .register_mcp_tools(qname.clone(), reg.tool, Some(reg.input_schema))
                     .await?;
                 qualified.push(qname);
             }
-            // Also keep mcp_state for future calls — but our registrations' tools already
-            // hold a clone of the handshake's mcp_state, not this new one. To make calls work,
-            // we should have used the handshake's mcp_state. So we discard the new one and
-            // instead keep the handshake's state via a leaked Arc? For MVP, we skip the extra
-            // state and just register — the tool's call will use its own state's client.
-            // The handshake's mcp_state is already Arc and will live as long as tool does
-            // (tool holds Arc). So we don't need to store it separately.
-            let _ = mcp_state; // keep for future pool
             Ok(qualified)
         }
-        Ok(_) => {
-            // No tools returned — fallback to placeholder
-            fallback_placeholder(tool_bridge, server_name, command, args).await
-        }
+        Ok(_) => Err(anyhow::anyhow!(
+            "MCP server '{server_name}' connected but exposed no tools"
+        )),
         Err(e) => {
-            // Real handshake failed — fallback to placeholder with error context
-            tracing::warn!(server = server_name, error = %e, "MCP real handshake failed, falling back to placeholder");
-            // Still return error to UI but also register placeholder for visibility?
-            // For now, fallback to placeholder so UI shows server, but also propagate error.
-            let placeholder = fallback_placeholder(tool_bridge, server_name, command, args).await?;
-            Err(anyhow::anyhow!(
-                "MCP handshake failed for '{}': {e}. Registered placeholder tool(s): {}",
-                server_name,
-                placeholder.join(", ")
-            ))
+            tracing::warn!(server = server_name, error = %e, "MCP handshake failed");
+            Err(anyhow::anyhow!("MCP handshake failed for '{server_name}': {e}"))
         }
     }
 }
 
+/// Spawn the server, list its tools, and bind them to a state that owns the client.
+///
+/// `get_tool_registrations` copies the state reference into every returned tool, and
+/// a tool call resolves its target with `McpState::get_client`. Handing it an empty
+/// state therefore makes every later call fail with "MCP server 'x' not found", so
+/// the live client is installed *before* the tools are created.
 async fn try_real_handshake(
     server_name: &str,
     command: &str,
     args: Vec<String>,
-) -> Result<Vec<xai_grok_mcp::servers::McpToolRegistration>> {
+) -> Result<(
+    Vec<xai_grok_mcp::servers::McpToolRegistration>,
+    Arc<TokioMutex<McpState>>,
+)> {
     let mcp_server = acp::McpServer::Stdio(
         acp::McpServerStdio::new(server_name.to_string(), std::path::PathBuf::from(command))
             .args(args.clone()),
@@ -115,8 +151,15 @@ async fn try_real_handshake(
     .map_err(|_| anyhow::anyhow!("MCP handshake timeout after 30s"))??;
 
     let client = Arc::new(client);
-    // Need a McpState to pass to get_tool_registrations
-    let mcp_state = Arc::new(TokioMutex::new(McpState::new(vec![])));
+    let mut state = McpState::new(vec![acp::McpServer::Stdio(
+        acp::McpServerStdio::new(server_name.to_string(), std::path::PathBuf::from(command))
+            .args(args),
+    )]);
+    state
+        .owned_clients
+        .insert(server_name.to_string(), Arc::clone(&client));
+    let mcp_state = Arc::new(TokioMutex::new(state));
+
     let regs = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         client.get_tool_registrations(mcp_state.clone()),
@@ -124,41 +167,7 @@ async fn try_real_handshake(
     .await
     .map_err(|_| anyhow::anyhow!("MCP list_tools timeout after 15s"))??;
 
-    Ok(regs)
-}
-
-async fn fallback_placeholder(
-    tool_bridge: &ToolBridge,
-    server_name: &str,
-    command: &str,
-    args: Vec<String>,
-) -> Result<Vec<String>> {
-    use xai_grok_workspace_types::MCP_TOOL_NAME_DELIMITER;
-    use xai_grok_mcp::servers::{McpState, McpTool};
-    use std::sync::Arc;
-
-    let mcp_server_config = acp::McpServer::Stdio(
-        acp::McpServerStdio::new(server_name.to_string(), std::path::PathBuf::from(command))
-            .args(args.clone()),
-    );
-    let mcp_state = Arc::new(TokioMutex::new(McpState::new(vec![mcp_server_config])));
-    let mcp_tool = McpTool::new(
-        "test_tool".to_string(),
-        "MCP placeholder — real handshake failed or no tools returned".to_string(),
-        server_name.to_string(),
-        mcp_state.clone(),
-        serde_json::json!({"type":"object","properties":{}}),
-        None,
-    );
-    if let Some(registration) = mcp_tool.into_registration() {
-        let qualified_name = format!("{}{}test_tool", server_name, MCP_TOOL_NAME_DELIMITER);
-        tool_bridge
-            .register_mcp_tools(qualified_name.clone(), registration.tool, Some(registration.input_schema))
-            .await?;
-        Ok(vec![qualified_name])
-    } else {
-        Err(anyhow::anyhow!("Failed to create MCP placeholder"))
-    }
+    Ok((regs, mcp_state))
 }
 
 /// Real HTTP handshake (uses start_mcp_server with Http)
@@ -180,17 +189,26 @@ pub async fn add_mcp_server_http_real(
     .await
     .map_err(|_| anyhow::anyhow!("MCP HTTP handshake timeout after 15s"))??;
     let client = Arc::new(client);
-    let mcp_state = Arc::new(TokioMutex::new(McpState::new(vec![])));
+    // Same contract as the stdio path: the state handed to `get_tool_registrations`
+    // is the state the tools will call through, so it must own the live client.
+    let mut state = McpState::new(vec![acp::McpServer::Http(acp::McpServerHttp::new(
+        server_name.to_string(),
+        url.to_string(),
+    ))]);
+    state
+        .owned_clients
+        .insert(server_name.to_string(), Arc::clone(&client));
+    let mcp_state = Arc::new(TokioMutex::new(state));
     let regs = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        client.get_tool_registrations(mcp_state),
+        client.get_tool_registrations(mcp_state.clone()),
     )
     .await
     .map_err(|_| anyhow::anyhow!("MCP HTTP list_tools timeout"))??;
     if regs.is_empty() {
-        anyhow::bail!("MCP HTTP server returned no tools");
+        anyhow::bail!("MCP HTTP server '{server_name}' returned no tools");
     }
-    let mut qualified = Vec::new();
+    let mut qualified = Vec::with_capacity(regs.len());
     for reg in regs {
         let qname = reg.name.clone();
         tool_bridge
@@ -245,7 +263,10 @@ pub async fn get_mcp_status(
         .collect()
 }
 
-/// Marketplace scaffold — lists popular MCP servers + hub skills as marketplace entries
+/// Curated starter list of well-known MCP servers. This is *not* a live
+/// marketplace: the entries are hand-written, so nothing here reports
+/// popularity, versions or availability. Install adds the config shown, which
+/// the user can then edit (paths, tokens) in the MCP section.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MarketplaceEntry {
     pub name: String,
@@ -255,60 +276,53 @@ pub struct MarketplaceEntry {
     pub args: Vec<String>,
     pub url: Option<String>,
     pub category: String,
-    pub install_count: Option<u32>,
 }
 
 pub fn scan_marketplace() -> Vec<MarketplaceEntry> {
-    vec![
-        MarketplaceEntry {
-            name: "filesystem".to_string(),
-            description: "Secure file operations within allowed directories".to_string(),
+    let npx = |pkg: &str, extra: Vec<String>| -> (Option<String>, Vec<String>) {
+        let mut args = vec!["-y".to_string(), pkg.to_string()];
+        args.extend(extra);
+        (Some("npx".to_string()), args)
+    };
+    let entries: Vec<(&str, &str, &str, (Option<String>, Vec<String>))> = vec![
+        (
+            "filesystem",
+            "File operations, scoped to the directory listed in the args (edit it after install)",
+            "Storage",
+            npx(
+                "@modelcontextprotocol/server-filesystem",
+                vec![std::env::temp_dir().to_string_lossy().into_owned()],
+            ),
+        ),
+        (
+            "github",
+            "GitHub repository, issues, and PR management (needs GITHUB_TOKEN in the server env)",
+            "Development",
+            npx("@modelcontextprotocol/server-github", vec![]),
+        ),
+        (
+            "brave-search",
+            "Web search via Brave API (needs BRAVE_API_KEY in the server env)",
+            "Search",
+            npx("@modelcontextprotocol/server-brave-search", vec![]),
+        ),
+        (
+            "memory",
+            "Knowledge-graph persistent memory",
+            "Memory",
+            npx("@modelcontextprotocol/server-memory", vec![]),
+        ),
+    ];
+    entries
+        .into_iter()
+        .map(|(name, description, category, (command, args))| MarketplaceEntry {
+            name: name.to_string(),
+            description: description.to_string(),
             transport: "stdio".to_string(),
-            command: Some("npx".to_string()),
-            args: vec!["-y".to_string(), "@modelcontextprotocol/server-filesystem".to_string(), "/tmp".to_string()],
+            command,
+            args,
             url: None,
-            category: "Storage".to_string(),
-            install_count: Some(15234),
-        },
-        MarketplaceEntry {
-            name: "github".to_string(),
-            description: "GitHub repository, issues, and PR management".to_string(),
-            transport: "stdio".to_string(),
-            command: Some("npx".to_string()),
-            args: vec!["-y".to_string(), "@modelcontextprotocol/server-github".to_string()],
-            url: None,
-            category: "Development".to_string(),
-            install_count: Some(8934),
-        },
-        MarketplaceEntry {
-            name: "brave-search".to_string(),
-            description: "Web search via Brave API".to_string(),
-            transport: "stdio".to_string(),
-            command: Some("npx".to_string()),
-            args: vec!["-y".to_string(), "@modelcontextprotocol/server-brave-search".to_string()],
-            url: None,
-            category: "Search".to_string(),
-            install_count: Some(5211),
-        },
-        MarketplaceEntry {
-            name: "memory".to_string(),
-            description: "Knowledge graph-based persistent memory".to_string(),
-            transport: "stdio".to_string(),
-            command: Some("npx".to_string()),
-            args: vec!["-y".to_string(), "@modelcontextprotocol/server-memory".to_string()],
-            url: None,
-            category: "Memory".to_string(),
-            install_count: Some(3421),
-        },
-        MarketplaceEntry {
-            name: "fetch".to_string(),
-            description: "Fetch and convert web content".to_string(),
-            transport: "stdio".to_string(),
-            command: Some("npx".to_string()),
-            args: vec!["-y".to_string(), "@modelcontextprotocol/server-fetch".to_string()],
-            url: None,
-            category: "Web".to_string(),
-            install_count: Some(7210),
-        },
-    ]
+            category: category.to_string(),
+        })
+        .collect()
 }
