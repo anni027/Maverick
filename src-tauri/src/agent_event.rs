@@ -61,6 +61,10 @@ pub enum AgentEvent {
         prompt_tokens: u64,
         completion_tokens: u64,
         total_tokens: u64,
+        /// Cumulative prompt tokens served from the provider prefix cache.
+        cached_prompt_tokens: u64,
+        /// Cumulative share of prompt tokens served from cache (0..=100).
+        cache_hit_percent: f64,
         cost_usd: f64,
     },
     /// Once per run when accumulated tokens cross 80% of the configured

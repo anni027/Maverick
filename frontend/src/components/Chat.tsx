@@ -4,7 +4,7 @@ import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { Message, AgentEventType, Artifact, PendingBatch, UiConfig, ProviderInfo, ReasoningProfile, ModelPreset } from '../types';
 import { artifactLanguageForPath } from '../types';
 import { type RunStatusData } from './RunStatusBar';
-import ApertureLogo, { ApertureTile } from './ApertureLogo';
+import ApertureLogo from './ApertureLogo';
 import ShinyText from './ShinyText';
 import { ChevronIcon, CopyIcon, CheckIcon } from './icons';
 import MarkdownRenderer from './MarkdownRenderer';
@@ -190,9 +190,11 @@ interface ChatProps {
   presetEffort?: { tier: string; token: number } | null;
   /** Live run state mirrored up for Settings → Status. */
   onRunStatus?: (status: RunStatusData | null, summary: string | null) => void;
+  /** Fired right after a message is submitted (App refreshes session titles). */
+  onMessageSent?: (sessionId: string) => void;
 }
 
-export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvider, onProviderChange, presets = [], onApplyPreset, onSavePresetRequest, onEffortChange, presetEffort, onRunStatus }: ChatProps) {
+export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvider, onProviderChange, presets = [], onApplyPreset, onSavePresetRequest, onEffortChange, presetEffort, onRunStatus, onMessageSent }: ChatProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -780,6 +782,14 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   };
 
   const handleAgentEvent = (event: AgentEventType) => {
+    // Clarifying questions are per-session and always shown, even if run
+    // ownership bookkeeping is stale (e.g. after a reload).
+    if (event.type === 'QuestionAsked') {
+      setPendingQuestions(prev => prev.some(q => q.id === event.id)
+        ? prev
+        : [...prev, { id: event.id, questions: event.questions }]);
+      return;
+    }
     // The listener already filters by session, but a second session can own
     // the run UI: events from a session that is not the current run's session
     // must not mutate another run's status bar / transcript.
@@ -1002,7 +1012,15 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
         if (now - lastStatusPushRef.current >= 1000) {
           lastStatusPushRef.current = now;
           setStatus(prev =>
-            prev ? { ...prev, totalTokens: event.total_tokens, costUsd: event.cost_usd, lastActivityAt: now } : prev,
+            prev
+              ? {
+                  ...prev,
+                  totalTokens: event.total_tokens,
+                  costUsd: event.cost_usd,
+                  cacheHitPercent: event.cache_hit_percent,
+                  lastActivityAt: now,
+                }
+              : prev,
           );
         } else {
           // Keep the ref fresh so the status bar lands on final totals.
@@ -1010,6 +1028,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
           if (s) {
             s.totalTokens = event.total_tokens;
             s.costUsd = event.cost_usd;
+            s.cacheHitPercent = event.cache_hit_percent;
           }
         }
         break;
@@ -1036,11 +1055,6 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
         setMessages(prev => [...prev, { id: `error-${Date.now()}`, role: 'assistant', content: `Error: ${event.message}`, timestamp: new Date() }]);
         finishRun('error', event.message);
         break;
-      case 'QuestionAsked':
-        setPendingQuestions(prev => prev.some(q => q.id === event.id)
-          ? prev
-          : [...prev, { id: event.id, questions: event.questions }]);
-        break;
       default:
         break;
     }
@@ -1051,9 +1065,18 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
 
   const handleSend = async (draft: string) => {
     if ((!draft.trim() && !attachments.length) || busy) return;
-    // Attachments serialize as fenced blocks; prompt context first, ask last.
+    // Images ride as inline multimodal parts (not fenced text); every other
+    // attachment (text, link context, staged file notes) serializes as a
+    // fenced block, prompt context first, ask last.
+    const images = attachments
+      .filter(a => a.kind === 'image')
+      .map(a => ({ name: a.name, data_url: a.content }));
     const blocks = attachments
-      .map(a => `[Attached file: ${a.name}]\n\`\`\`\n${a.content}\n\`\`\``)
+      .map(a =>
+        a.kind === 'image'
+          ? `[Attached image: ${a.name}]`
+          : `[Attached file: ${a.name}]\n\`\`\`\n${a.content}\n\`\`\``,
+      )
       .join('\n\n');
     const text = blocks ? `${blocks}\n\n${draft.trim()}` : draft;
     const sentSession = sessionId;
@@ -1087,7 +1110,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
     const startedAt = Date.now();
     const init: RunStatusData = {
       segment: 1, maxSegments: 1, turn: 0, startedAt, lastActivityAt: startedAt,
-      totalTokens: 0, costUsd: 0, lastTool: null, capUsd: null, finished: false,
+      totalTokens: 0, costUsd: 0, cacheHitPercent: 0, lastTool: null, capUsd: null, finished: false,
     };
     runStatusRef.current = init;
     setRunStatus(init);
@@ -1106,10 +1129,14 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
     const stillMyRun = () => runSessionIdRef.current === sentSession;
     const visibleHere = () => sessionIdRef.current === sentSession;
     try {
+      // The backend names the session from this first prompt; tell App now so
+      // the sidebar and header refresh while the run is still streaming.
+      onMessageSent?.(sentSession);
       await invoke('send_message', {
         session_id: sentSession,
         text,
         effort: effort && efforts.includes(effort) ? effort : null,
+        images: images.length ? images : null,
       });
       if (!stillMyRun()) {
         notifyUser('Maverick — run finished', 'A background run finished.');
@@ -1225,7 +1252,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   const isEmptyState = messages.length === 0;
 
   return (
-    <div style={{display:'flex', flexDirection:'column', flex:1, minHeight:0, background:'var(--bg)', position:'relative',
+    <div style={{display:'flex', flexDirection:'column', flex:1, minHeight:0, background:'transparent', position:'relative',
       // Dock the composer column beside the artifact viewer instead of
       // letting it continue underneath the overlay.
       marginRight: artifactOpen ? drawerWidth : 0, transition: 'margin-right 0.2s ease'}}>
@@ -1258,21 +1285,24 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
       {/* Floating prompt dock — on the home screen it expands to fill the
           viewport and centers logo → fun headline → composer. */}
       <div
+        className={isEmptyState ? undefined : 'mv-composer-dock'}
         style={isEmptyState
-          ? { flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', padding: '0 16px', background: 'none' }
-          : { padding: '0 16px 20px', background: 'linear-gradient(transparent, var(--bg) 28%)', flexShrink: 0, display: 'flex', justifyContent: 'center' }}
+          ? { flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', padding: '0 20px', background: 'none' }
+          : undefined}
       >
         <div
           className="thread-composer-surface"
           style={{ width: '100%', maxWidth: '768px', display: 'flex', flexDirection: 'column', gap: isEmptyState ? '18px' : '8px' }}
         >
           {isEmptyState && (
-            <div style={{display:'flex', flexDirection:'column', alignItems:'center', gap:'18px', textAlign:'center'}}>
+            <div style={{display:'flex', flexDirection:'column', alignItems:'center', gap:'16px', textAlign:'center'}}>
               <div style={{
-                width:'48px', height:'48px', borderRadius:'50%', background:'var(--panel)',
-                border:'1px solid var(--line)', display:'flex', alignItems:'center', justifyContent:'center',
+                width:'64px', height:'64px', borderRadius:'22px',
+                background:'var(--accent-gradient)',
+                boxShadow:'0 24px 48px -24px rgba(0,0,0,.65), inset 0 1px 0 rgba(255,255,255,.4)',
+                display:'flex', alignItems:'center', justifyContent:'center', color:'var(--accent-on)',
               }}>
-                <ApertureLogo size={28} />
+                <ApertureLogo size={34} />
               </div>
               <div
                 onClick={() => setGreeting(prev => pickHeadline(prev))}
@@ -1281,13 +1311,36 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
               >
                 <ShinyText
                   text={greeting}
-                  color="var(--muted)"
-                  shineColor="var(--text)"
+                  color="var(--text)"
+                  shineColor="var(--accent-2)"
                   spread={120}
                   speed={3}
                   direction="left"
-                  className="text-[30px] font-medium tracking-[-0.025em] leading-[1.2]"
+                  className="text-[32px] font-semibold tracking-[-0.03em] leading-[1.15]"
                 />
+              </div>
+              <div className="mono" style={{ fontSize:'11px', color:'var(--faint)', letterSpacing:'0.02em', marginTop:'-6px' }}>
+                Ask anything, run tools, or point me at your workspace.
+              </div>
+              <div style={{ display:'flex', flexWrap:'wrap', justifyContent:'center', gap:'8px', marginTop:'2px' }}>
+                {[
+                  'Summarize this workspace',
+                  'Fix my last build error',
+                  'Draft a new Tauri command',
+                ].map(s => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setInput(s)}
+                    style={{
+                      padding:'7px 12px', borderRadius:999, fontSize:'12px',
+                      background:'var(--panel-2)', border:'1px solid var(--line)',
+                      color:'var(--muted)',
+                    }}
+                  >
+                    {s}
+                  </button>
+                ))}
               </div>
             </div>
           )}
@@ -1304,7 +1357,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
               {runBanner.text}
             </div>
           )}
-          {runHere && pendingQuestions.length > 0 && (
+          {pendingQuestions.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
               {pendingQuestions.map(b => (
                 <QuestionCard
@@ -1367,13 +1420,13 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
             sources={[]}
             commands={[]}
             busy={busy}
-            background="#00000d"
-            color="#f5f5f5"
-            menuBackground="#000006"
-            sparkColor="#ffffff"
+            background="var(--composer-bg)"
+            color="var(--composer-ink)"
+            menuBackground="var(--composer-menu)"
+            sparkColor="var(--accent)"
             sparkBoost={1}
             width={768}
-            radius={16}
+            radius={26}
           />
         </div>
       </div>
@@ -1387,8 +1440,8 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
         />
       )}
       {showMcpDialog && (
-        <div style={{position:'fixed', inset:0, background:'rgba(0,0,0,0.55)', backdropFilter:'blur(10px)', display:'flex', alignItems:'center', justifyContent:'center', zIndex:100, padding:'16px'}}>
-          <div className="panel" style={{width:'100%', maxWidth:'520px', padding:'22px', borderRadius:'20px', border:'1px solid var(--line)'}}>
+        <div style={{position:'fixed', inset:0, background:'rgba(0, 0, 0, 0.40)', backdropFilter:'blur(10px)', display:'flex', alignItems:'center', justifyContent:'center', zIndex:100, padding:'16px'}}>
+          <div className="panel" style={{width:'100%', maxWidth:'520px', padding:'22px', borderRadius:'26px', border:'1px solid var(--line)', background:'var(--surface)', boxShadow:'0 40px 80px -40px rgba(0,0,0,0.40)'}}>
             <div style={{display:'flex', alignItems:'center', gap:'10px', marginBottom:'16px'}}>
               <span style={{width:'28px', height:'28px', borderRadius:'8px', background:'var(--void)', border:'1px solid var(--line)', display:'flex', alignItems:'center', justifyContent:'center'}}><ApertureLogo size={16} /></span>
               <div><div style={{fontWeight:600, fontSize:'14px'}}>Add MCP server</div><div className="mono" style={{fontSize:'11px', color:'var(--muted)'}}>Extend Maverick with external tools</div></div>
@@ -1593,21 +1646,19 @@ function MessageBubble({ message, compact = false, onOpenArtifact, onPreviewFile
   // 2. User Message
   if (isUser) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'flex-end', padding: compact ? '4px 0' : '10px 0' }}>
-        <div
-          style={{
-            maxWidth: '82%',
-            background: 'var(--bubble-user)',
-            color: 'var(--text)',
-            padding: '10px 18px',
-            borderRadius: '22px',
-            border: '1px solid var(--line)',
-          }}
-        >
-          <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '15px', lineHeight: 1.6 }}>
+      <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'flex-start', gap: '12px', padding: compact ? '6px 0' : '14px 0' }}>
+        <div className="mv-user-bubble">
+          <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '14.5px', lineHeight: 1.65 }}>
             {message.content}
           </div>
         </div>
+        <span
+          className="mv-avatar"
+          style={{ marginTop: 2, background: 'var(--accent-gradient)', border: 'none', color: 'var(--accent-on)', fontWeight: 700 }}
+          aria-hidden="true"
+        >
+          OP
+        </span>
       </div>
     );
   }
@@ -1617,8 +1668,10 @@ function MessageBubble({ message, compact = false, onOpenArtifact, onPreviewFile
   const hasContent = message.content.length > 0;
 
   return (
-    <div style={{ display: 'flex', gap: '14px', padding: compact ? '6px 0' : '16px 0', alignItems: 'flex-start' }}>
-      <ApertureTile size={28} />
+    <div style={{ display: 'flex', gap: '12px', padding: compact ? '8px 0' : '18px 0', alignItems: 'flex-start' }}>
+      <span className="mv-avatar" style={{ marginTop: 2 }} aria-hidden="true">
+        <ApertureLogo size={18} />
+      </span>
       <div style={{ minWidth: 0, flex: 1, paddingTop: '1px' }}>
         {/* Collapsible Reasoning */}
         {message.thinking && message.thinking.steps.length > 0 && (
@@ -1638,12 +1691,15 @@ function MessageBubble({ message, compact = false, onOpenArtifact, onPreviewFile
 
         {/* Assistant Content */}
         {(hasContent || message.isStreaming) && (
-          <div style={{
-            background: isError ? 'var(--error-bg)' : 'transparent',
-            border: isError ? '1px solid var(--error-border)' : 'none',
-            padding: isError ? '12px 14px' : '0',
-            borderRadius: isError ? '12px' : '0'
-          }}>
+          <div
+            className={isError ? undefined : 'mv-assistant-bubble'}
+            style={isError ? {
+              background: 'var(--error-bg)',
+              border: '1px solid var(--error-border)',
+              padding: '14px 16px',
+              borderRadius: '18px',
+            } : undefined}
+          >
             {isError ? (
               <div style={{ whiteSpace: 'pre-wrap', color: 'var(--error)', fontSize: '14px' }}>{message.content}</div>
             ) : (

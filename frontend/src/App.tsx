@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import Chat from './components/Chat';
 import SessionSidebar from './components/SessionSidebar';
+import WorkspacePanel from './components/WorkspacePanel';
 import ModelPresetBadge from './components/ModelPresetBadge';
 import Settings from './components/Settings';
 import ApertureLogo from './components/ApertureLogo';
@@ -17,10 +18,14 @@ export default function App() {
   // `demo-session` directory whenever startup partially failed.
   const [sessionId, setSessionId] = useState('');
   const [sessions, setSessions] = useState<string[]>([]);
+  // Session titles recorded from each chat's first prompt (id -> title).
+  const [titles, setTitles] = useState<Record<string, string>>({});
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [selectedProvider, setSelectedProvider] = useState('');
   const [tools, setTools] = useState<string[]>([]);
   const [showSidebar, setShowSidebar] = useState(true);
+  // Right-hand workspace panel (files/artifacts). Default open on wide windows.
+  const [showWorkspace, setShowWorkspace] = useState(() => window.innerWidth >= 1180);
   // Sidebar width: drag the right edge to resize (180–480px), persisted.
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     try {
@@ -132,7 +137,7 @@ export default function App() {
   const { setMode } = useTheme();
   useEffect(() => {
     const t = uiConfig.theme;
-    setMode(t === 'light' || t === 'dark' || t === 'system' ? (t as ThemeMode) : 'dark');
+    setMode(t === 'light' || t === 'dark' || t === 'system' ? (t as ThemeMode) : 'light');
   }, [uiConfig.theme, setMode]);
 
   // Debug tap: full event payloads in dev only — never in prod builds. Own
@@ -172,6 +177,7 @@ export default function App() {
       try {
         const l = await withTimeout(invoke<string[]>('list_sessions'), 5000, 'list_sessions');
         setSessions(l);
+        void refreshTitles();
         // First existing session, or a fresh id for a first-ever run.
         target = l.length ? l[0] : `session-${Date.now()}`;
         setSessionId(target);
@@ -226,6 +232,14 @@ export default function App() {
       }
       setInitStep('Ready');
     } catch(e){ setInitError(String(e)); } finally { clearTimeout(fallback); setTimeout(()=>setIsInitialized(true), 200); }
+  };
+
+  const refreshTitles = async () => {
+    try {
+      setTitles(await invoke<Record<string, string>>('list_session_titles'));
+    } catch {
+      /* titles are cosmetic — the session id still renders */
+    }
   };
 
   const handleSelectSession = async (id:string) => {
@@ -396,12 +410,13 @@ export default function App() {
   )?.id;
 
   return (
-    <div style={{display:'flex', height:'100vh', background:'var(--bg)', overflow:'hidden'}}>
+    <div className="mv-shell">
       {showSidebar && (
-        <div style={{width:sidebarWidth, minWidth:sidebarWidth, position:'relative', display:'flex', flexDirection:'column', background:'var(--panel-2)', borderRight:'1px solid var(--line)'}}>
+        <div className="mv-sidebar-card" style={{ width: sidebarWidth, minWidth: sidebarWidth }}>
           <div className="sidebar-resize" onPointerDown={startSidebarResize} role="separator" aria-orientation="vertical" aria-label="Resize sidebar" />
           <SessionSidebar
             sessions={sessions}
+            titles={titles}
             currentSession={sessionId}
             onSelect={handleSelectSession}
             onNew={handleNewSession}
@@ -409,23 +424,22 @@ export default function App() {
             onRename={handleRenameSession}
             onOpenSettings={()=>setShowSettings(true)}
             onToggleSidebar={()=>setShowSidebar(false)}
+            onToggleWorkspace={()=>setShowWorkspace(v => !v)}
+            workspaceOpen={showWorkspace}
           />
         </div>
       )}
 
-      <div style={{flex:1, display:'flex', flexDirection:'column', minWidth:0, background:'var(--bg)'}}>
-        <header style={{
-          height:'52px', display:'flex', alignItems:'center', justifyContent:'space-between', padding:'0 16px',
-          borderBottom:'1px solid var(--line)', background:'var(--header-bg)', backdropFilter:'blur(12px)', flexShrink:0
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+      <div className="mv-main">
+        <header className="mv-header-card">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
             {!showSidebar && (
               <button
                 className="btn-ghost btn-ico"
                 onClick={()=>setShowSidebar(true)}
                 aria-label="Open sidebar"
                 title="Open sidebar"
-                style={{ padding: '6px', borderRadius: '8px', color: 'var(--muted)' }}
+                style={{ color: 'var(--muted)' }}
               >
                 <PanelIcon size={16} />
               </button>
@@ -442,7 +456,22 @@ export default function App() {
             />
           </div>
 
+          <div className="mv-header-title" title={titles[sessionId] || sessionId || 'New chat'}>
+            {titles[sessionId] || sessionId || 'New chat'}
+          </div>
+
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <button
+              type="button"
+              className="btn-ghost btn-ico"
+              onClick={()=>setShowWorkspace(v => !v)}
+              aria-label={showWorkspace ? 'Hide workspace panel' : 'Show workspace panel'}
+              title={showWorkspace ? 'Hide workspace' : 'Show workspace'}
+              data-on={showWorkspace ? '' : undefined}
+              style={{ color: showWorkspace ? 'var(--accent)' : 'var(--muted)', borderColor: showWorkspace ? 'var(--accent-border)' : 'var(--line)', background: showWorkspace ? 'var(--accent-dim)' : 'transparent' }}
+            >
+              <PanelIcon size={16} />
+            </button>
             {!showSidebar && (
               <button
                 type="button"
@@ -450,7 +479,7 @@ export default function App() {
                 onClick={handleNewSession}
                 aria-label="New chat"
                 title="New chat"
-                style={{ padding: '6px', borderRadius: '8px', color: 'var(--muted)' }}
+                style={{ color: 'var(--muted)' }}
               >
                 <PlusIcon size={16} />
               </button>
@@ -460,29 +489,35 @@ export default function App() {
               onClick={()=>setShowSettings(true)}
               aria-label="Settings"
               title="Settings"
-              style={{ padding: '6px', borderRadius: '8px', color: 'var(--muted)' }}
+              style={{ color: 'var(--muted)' }}
             >
               <SettingsIcon size={16} />
             </button>
           </div>
         </header>
 
-        <div style={{flex:1, display:'flex', minWidth:0, overflow:'hidden', position:'relative'}}>
-          <Chat
-            sessionId={sessionId}
-            onAddMcp={handleAddMcp}
-            availableTools={tools}
-            ui={uiConfig}
-            providers={visibleProviders.length ? visibleProviders : providers}
-            selectedProvider={selectedProvider}
-            onProviderChange={handleProviderChange}
-            presets={presets}
-            onApplyPreset={applyPreset}
-            onSavePresetRequest={() => setPresetDialog({ open: true, name: '' })}
-            onEffortChange={setCurrentEffort}
-            presetEffort={presetEffort}
-            onRunStatus={handleRunStatus}
-          />
+        <div className="mv-content">
+          <div className="mv-chat-card">
+            <Chat
+              sessionId={sessionId}
+              onAddMcp={handleAddMcp}
+              availableTools={tools}
+              ui={uiConfig}
+              providers={visibleProviders.length ? visibleProviders : providers}
+              selectedProvider={selectedProvider}
+              onProviderChange={handleProviderChange}
+              presets={presets}
+              onApplyPreset={applyPreset}
+              onSavePresetRequest={() => setPresetDialog({ open: true, name: '' })}
+              onEffortChange={setCurrentEffort}
+              presetEffort={presetEffort}
+              onRunStatus={handleRunStatus}
+              onMessageSent={() => window.setTimeout(() => void refreshTitles(), 300)}
+            />
+          </div>
+          {showWorkspace && (
+            <WorkspacePanel sessionId={sessionId} onClose={() => setShowWorkspace(false)} />
+          )}
         </div>
       </div>
 
@@ -490,12 +525,12 @@ export default function App() {
       {/* Save-as-preset name dialog */}
       {presetDialog.open && (
         <div
-          style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.55)', zIndex:150, display:'flex', alignItems:'center', justifyContent:'center' }}
+          style={{ position:'fixed', inset:0, background:'rgba(0, 0, 0, 0.40)', backdropFilter:'blur(10px)', zIndex:150, display:'flex', alignItems:'center', justifyContent:'center' }}
           onClick={() => setPresetDialog({ open:false, name:'' })}
         >
           <div
             className="panel"
-            style={{ width:'340px', padding:'16px', display:'flex', flexDirection:'column', gap:'10px' }}
+            style={{ width:'340px', padding:'18px', display:'flex', flexDirection:'column', gap:'10px', borderRadius:'24px', background:'var(--surface)', boxShadow:'0 40px 80px -40px rgba(0,0,0,0.40)' }}
             onClick={e => e.stopPropagation()}
           >
             <div style={{ fontWeight:600, fontSize:'13px' }}>Save model preset</div>

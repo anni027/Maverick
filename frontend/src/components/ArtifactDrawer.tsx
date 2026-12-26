@@ -116,17 +116,21 @@ export default function ArtifactDrawer({ artifacts, activeId, onSelect, onClose,
     <div
       style={{
         position: 'fixed',
-        top: 0,
-        right: 0,
-        bottom: 0,
+        top: 14,
+        right: 14,
+        bottom: 14,
         width: `${width}px`,
         maxWidth: 'calc(100vw - 100px)',
         zIndex: 60,
-        background: 'var(--panel)',
-        borderLeft: '1px solid var(--line)',
-        boxShadow: '-16px 0 48px rgba(0,0,0,0.4)',
+        background: 'var(--surface)',
+        backdropFilter: 'blur(24px) saturate(1.15)',
+        WebkitBackdropFilter: 'blur(24px) saturate(1.15)',
+        border: '1px solid rgba(255,255,255,0.55)',
+        borderRadius: '26px',
+        boxShadow: '0 32px 64px -32px rgba(0,0,0,0.40)',
         display: 'flex',
         flexDirection: 'column',
+        overflow: 'hidden',
       }}
       role="dialog"
       aria-label="Artifact viewer"

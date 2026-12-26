@@ -119,6 +119,99 @@ pub const COMPACT_THRESHOLD_TOKENS: u64 = 108_800;
 /// Marker so checkpoints are recognizable in JSONL history.
 pub const COMPACTION_SUMMARY_MARKER: &str = "[COMPACTION SUMMARY]";
 
+/// Marker prefix for a tool result whose body was archived to a file in the
+/// workspace. The stub is written once and never edited again, so the prompt
+/// prefix stays byte-stable across later turns (the provider prefix cache is
+/// only reusable up to the first changed token).
+///
+/// Note: the caller's real provider may not populate cache metrics; this
+/// marker is about *bad* prefix rewrites, not a specific vendor.
+pub const TOOL_ARCHIVE_STUB_PREFIX: &str = "[tool output archived]";
+
+/// Default minimum tool-result size worth archiving (bytes). Below this the
+/// rewrite costs more than keeping the text.
+pub const ARCHIVE_MIN_BYTES: usize = 4_000;
+
+/// Number of newest tool results kept verbatim by [`stub_older_tool_results`].
+pub const ARCHIVE_KEEP_NEWEST: usize = 8;
+
+/// Directory (relative to the session workspace) the archives are written to.
+pub const ARCHIVE_DIR: &str = ".maverick/context-archive";
+
+/// One archived tool result: deterministic file stem + original text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedResult {
+    pub id: String,
+    pub text: String,
+}
+
+/// Deterministic, filesystem-safe id for an archived tool result.
+/// FNV-1a over the tool call id + the item index so two results with the same
+/// call id (a retry) never clobber each other.
+fn archive_id(tool_call_id: &str, index: usize) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in tool_call_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{index:04}-{hash:016x}")
+}
+
+/// Replace older, large tool results with immutable archive stubs.
+///
+/// This is the cache-friendly alternative to
+/// [`build_checkpoint_history_with`]: every message stays where it was and
+/// only the *content* of tool results older than the newest `keep_newest` and
+/// larger than `min_bytes` is swapped for a short stub pointing at the saved
+/// file. Stubs already carrying [`TOOL_ARCHIVE_STUB_PREFIX`] are skipped, so
+/// repeated calls converge and a stub is never rewritten.
+///
+/// Returns `None` when nothing would change (short history, small results, or
+/// only already-archived ones).
+pub fn stub_older_tool_results(
+    history: &[ConversationItem],
+    keep_newest: usize,
+    min_bytes: usize,
+) -> Option<(Vec<ConversationItem>, Vec<ArchivedResult>)> {
+    let tool_indexes: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| matches!(item, ConversationItem::ToolResult(_)))
+        .map(|(index, _)| index)
+        .collect();
+    if tool_indexes.len() <= keep_newest {
+        return None;
+    }
+    let cutoff = tool_indexes.len() - keep_newest;
+    let mut next = history.to_vec();
+    let mut archives = Vec::new();
+    for &index in &tool_indexes[..cutoff] {
+        let ConversationItem::ToolResult(result) = &next[index] else {
+            continue;
+        };
+        let text = result.content.to_string();
+        if text.starts_with(TOOL_ARCHIVE_STUB_PREFIX) || text.len() < min_bytes {
+            continue;
+        }
+        let id = archive_id(&result.tool_call_id, index);
+        let preview: String = text.chars().take(200).collect();
+        let stub = format!(
+            "{TOOL_ARCHIVE_STUB_PREFIX} id={id} bytes={} — full output saved to {ARCHIVE_DIR}/{id}.txt \
+             (read it if you need the exact text). Preview: {preview}",
+            text.len()
+        );
+        let mut archived = result.clone();
+        archived.content = std::sync::Arc::from(stub.as_str());
+        next[index] = ConversationItem::ToolResult(archived);
+        archives.push(ArchivedResult { id, text });
+    }
+    if archives.is_empty() {
+        None
+    } else {
+        Some((next, archives))
+    }
+}
+
 /// Decide whether `estimated_tokens` warrants a checkpoint.
 /// Legacy default-policy entry point (85% of 128k); prefer
 /// [`CompactPolicy::decide`] for config-driven checks.
@@ -402,5 +495,60 @@ mod tests {
         let empty = build_checkpoint_summary(&[], None);
         assert!(empty.contains("No open todos"));
         assert!(empty.contains("No segment summary"));
+    }
+
+    fn tool_history(results: &[(usize, &str)]) -> Vec<ConversationItem> {
+        let mut history = vec![ConversationItem::system("sys".to_string())];
+        history.push(user("go"));
+        for (index, text) in results {
+            history.push(ConversationItem::tool_result(&format!("call-{index}"), *text));
+        }
+        history
+    }
+
+    /// Archive instead of folding: the message list survives, only the body of
+    /// an old large tool result is swapped for a stub, and the original bytes
+    /// come back for the caller to persist.
+    #[test]
+    fn archives_old_large_tool_results_in_place() {
+        let big = "x".repeat(500);
+        let history = tool_history(&[(0, "small"), (1, &big), (2, &big)]);
+        // keep_newest = 1 -> only the last stays verbatim.
+        let (next, archives) =
+            stub_older_tool_results(&history, 1, 400).expect("should archive");
+        assert_eq!(next.len(), history.len(), "message list is preserved");
+        assert_eq!(archives.len(), 1, "the small result is left alone");
+        assert_eq!(archives[0].text, big, "original bytes are returned");
+        // next[2] is the small result (left verbatim); next[3] is the older
+        // big one (stubbed); next[4] is the newest (kept verbatim).
+        let ConversationItem::ToolResult(small) = &next[2] else {
+            panic!("expected tool result");
+        };
+        assert_eq!(small.content.as_ref(), "small");
+        let ConversationItem::ToolResult(stubbed) = &next[3] else {
+            panic!("expected tool result");
+        };
+        assert!(stubbed.content.starts_with(TOOL_ARCHIVE_STUB_PREFIX));
+        assert!(stubbed.content.contains(&archives[0].id));
+        let ConversationItem::ToolResult(newest) = &next[4] else {
+            panic!("expected tool result");
+        };
+        assert_eq!(newest.content.as_ref(), big.as_str());
+    }
+
+    /// A second pass over already-stubbed history is a no-op: stubs are never
+    /// rewritten, which is what keeps the prompt prefix cacheable.
+    #[test]
+    fn stubbing_converges_and_never_rewrites_a_stub() {
+        let big = "y".repeat(500);
+        let history = tool_history(&[(0, &big), (1, &big)]);
+        let (once, _) = stub_older_tool_results(&history, 1, 400).expect("first pass");
+        assert!(stub_older_tool_results(&once, 1, 400).is_none(), "converged");
+    }
+
+    #[test]
+    fn no_archive_when_history_is_short_or_small() {
+        let history = tool_history(&[(0, "tiny")]);
+        assert!(stub_older_tool_results(&history, 8, ARCHIVE_MIN_BYTES).is_none());
     }
 }

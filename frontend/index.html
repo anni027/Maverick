@@ -10,7 +10,7 @@
       // backend UiConfig.theme remains the source of truth once React boots.
       (function () {
         try {
-          var m = localStorage.getItem('maverick.theme') || 'dark';
+          var m = localStorage.getItem('maverick.theme') || 'light';
           var dark = m === 'dark' || (m !== 'light' &&
             (!window.matchMedia || window.matchMedia('(prefers-color-scheme: dark)').matches));
           document.documentElement.classList.toggle('dark', dark);

@@ -7,7 +7,11 @@ export interface Attachment {
   id: string;
   name: string;
   size: number;
+  /// Text content, an image data URL (`kind: 'image'`), or a staged-file note.
   content: string;
+  /// `image` → sent as an inline multimodal part; `link` → fetched page text;
+  /// `file` → text or a workspace-staged path reference.
+  kind?: 'file' | 'image' | 'link';
 }
 
 interface WorkspaceEntry {
@@ -37,6 +41,10 @@ interface ComposerPlusMenuProps {
 
 const OS_FILE_CAP = 12 * 1024;
 const OS_FILE_MAX_BYTES = 5 * 1024 * 1024;
+/// Images above this are refused (inline data URLs travel with every turn).
+const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+/// Video / binary files up to this size are staged inside the workspace.
+const STAGE_MAX_BYTES = 64 * 1024 * 1024;
 
 export function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -60,7 +68,8 @@ const panelStyle: React.CSSProperties = {
 
 export default function ComposerPlusMenu({ sessionId, onAttach, onInsertSkill, onAddMcp, memoryEnabled, onToggleMemory }: ComposerPlusMenuProps) {
   const [open, setOpen] = useState(false);
-  const [view, setView] = useState<'root' | 'files' | 'skills'>('root');
+  const [view, setView] = useState<'root' | 'files' | 'skills' | 'link'>('root');
+  const [linkUrl, setLinkUrl] = useState('');
   const [wsPath, setWsPath] = useState('');
   const [entries, setEntries] = useState<WorkspaceEntry[]>([]);
   const [skills, setSkills] = useState<SkillRow[]>([]);
@@ -120,24 +129,86 @@ export default function ComposerPlusMenu({ sessionId, onAttach, onInsertSkill, o
     setErr(null);
   };
 
+  const readDataUrl = (f: File) =>
+    new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result));
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(f);
+    });
+
   const pickOsFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = '';
     for (const f of files) {
-      if (f.size > OS_FILE_MAX_BYTES) {
-        alert(`${f.name}: larger than 5 MB`);
+      if (f.type.startsWith('image/')) {
+        if (f.size > IMAGE_MAX_BYTES) {
+          alert(`${f.name}: image larger than 5 MB`);
+          continue;
+        }
+        // Inline multimodal part: the model sees the image directly.
+        const dataUrl = await readDataUrl(f);
+        onAttach({ id: mkId(), name: f.name, size: f.size, content: dataUrl, kind: 'image' });
+        continue;
+      }
+      // Video, binary, or anything above the text cap: stage it inside the
+      // workspace and hand the agent the path instead of megabytes of prompt.
+      if (f.type.startsWith('video/') || f.size > OS_FILE_MAX_BYTES) {
+        if (f.size > STAGE_MAX_BYTES) {
+          alert(`${f.name}: larger than 64 MB`);
+          continue;
+        }
+        try {
+          const dataUrl = await readDataUrl(f);
+          const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+          const path = await invoke<string>('stage_attachment', {
+            session_id: sessionId,
+            name: f.name,
+            data_base64: base64,
+          });
+          onAttach({
+            id: mkId(),
+            name: f.name,
+            size: f.size,
+            kind: 'file',
+            content: `[Saved to ${path} — inspect it with your tools (${fmtBytes(f.size)}).]`,
+          });
+        } catch (err) {
+          alert(`${f.name}: ${String(err)}`);
+        }
         continue;
       }
       // Read only the cap slice — never materialize a whole large file.
       let text = await f.slice(0, OS_FILE_CAP).text();
       if (text.includes('\u0000')) {
-        alert(`${f.name}: binary file — only text files can be attached`);
+        alert(`${f.name}: binary file — attach as an image/video or keep it under 5 MB`);
         continue;
       }
       if (f.size > OS_FILE_CAP) text += '\n…[truncated at 12 KB]';
-      onAttach({ id: mkId(), name: f.name, size: f.size, content: text });
+      onAttach({ id: mkId(), name: f.name, size: f.size, content: text, kind: 'file' });
     }
     setOpen(false);
+  };
+
+  const fetchLink = async () => {
+    const url = linkUrl.trim();
+    if (!url) return;
+    setLoading(true);
+    setErr(null);
+    try {
+      const r = await invoke<{ url: string; title: string; text: string; truncated: boolean }>(
+        'fetch_link_context',
+        { url },
+      );
+      const content = `Source: ${r.url}${r.title ? `\nTitle: ${r.title}` : ''}\n\n${r.text}${r.truncated ? '\n…[truncated]' : ''}`;
+      onAttach({ id: mkId(), name: r.title || r.url, size: content.length, content, kind: 'link' });
+      setLinkUrl('');
+      setOpen(false);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setLoading(false);
+    }
   };
 
   const attachWorkspaceFile = async (entry: WorkspaceEntry) => {
@@ -165,7 +236,7 @@ export default function ComposerPlusMenu({ sessionId, onAttach, onInsertSkill, o
       key: 'file',
       icon: <AttachIcon size={15} />,
       label: 'Attach file',
-      hint: 'text files · 12 KB cap',
+      hint: 'text · images · video · large files',
       onClick: () => fileInputRef.current?.click(),
     },
     {
@@ -174,6 +245,16 @@ export default function ComposerPlusMenu({ sessionId, onAttach, onInsertSkill, o
       label: 'Workspace files',
       hint: 'browse & attach',
       onClick: () => loadFiles(''),
+    },
+    {
+      key: 'link',
+      icon: <AttachIcon size={15} />,
+      label: 'Add link',
+      hint: 'fetch a page as context',
+      onClick: () => {
+        setErr(null);
+        setView('link');
+      },
     },
     {
       key: 'skills',
@@ -265,6 +346,41 @@ export default function ComposerPlusMenu({ sessionId, onAttach, onInsertSkill, o
                   {memoryEnabled ? 'On' : 'Off'}
                 </span>
               </button>
+            </>
+          )}
+
+          {view === 'link' && (
+            <>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 6px 8px', borderBottom: '1px solid var(--line)', marginBottom: 4 }}>
+                <button className="pm-back" aria-label="Back" onClick={openRoot}>
+                  <ChevronIcon size={13} className="pm-chev" />
+                </button>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>Add link</div>
+              </div>
+              <div style={{ display: 'flex', gap: 6, padding: '4px 6px 6px' }}>
+                <input
+                  autoFocus
+                  value={linkUrl}
+                  onChange={e => setLinkUrl(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') void fetchLink();
+                  }}
+                  placeholder="https://…"
+                  style={{ flex: 1, minWidth: 0, fontSize: 12 }}
+                />
+                <button className="btn-accent" onClick={() => void fetchLink()} disabled={loading || !linkUrl.trim()} style={{ borderRadius: 999 }}>
+                  Fetch
+                </button>
+              </div>
+              {loading && (
+                <div className="mono" style={{ padding: '10px 10px', fontSize: 11.5, color: 'var(--muted)' }}>fetching…</div>
+              )}
+              {err && (
+                <div className="mono" style={{ padding: '10px 10px', fontSize: 11, color: 'var(--error, #f87171)', wordBreak: 'break-word' }}>{err}</div>
+              )}
+              <div className="mono" style={{ padding: '6px 10px 4px', fontSize: 10.5, color: 'var(--faint)' }}>
+                Fetches the page's readable text and adds it to this message's context.
+              </div>
             </>
           )}
 

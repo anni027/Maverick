@@ -230,6 +230,340 @@ const Card = defineComponent({
 });
 
 /* ------------------------------------------------------------------ */
+/* Rich visualization components                                       */
+/* ------------------------------------------------------------------ */
+
+const SHADES = [1, 0.72, 0.5, 0.34, 0.22, 0.14];
+
+const DonutChart = defineComponent({
+  name: 'DonutChart',
+  description: 'A donut/ring chart for parts of a whole. segments: label + numeric value.',
+  props: z.object({
+    title: z.string().optional().describe('Optional chart title'),
+    segments: z
+      .array(z.object({ label: z.string().describe('Segment label'), value: z.number().describe('Numeric value') }))
+      .describe('Segments of the ring'),
+    centerLabel: z.string().optional().describe('Small caption in the hole, e.g. total'),
+  }),
+  component: ({ props }) => {
+    const total = Math.max(1, props.segments.reduce((s, x) => s + Math.max(0, x.value), 0));
+    const r = 54;
+    const c = 2 * Math.PI * r;
+    let offset = 0;
+    return (
+      <div style={card}>
+        {props.title ? <div style={{ fontWeight: 600, marginBottom: 8, color: 'var(--text)' }}>{props.title}</div> : null}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap' }}>
+          <svg viewBox="0 0 140 140" width={140} height={140} role="img" aria-label={props.title ?? 'donut chart'}>
+            <circle cx={70} cy={70} r={r} fill="none" stroke="var(--line)" strokeWidth={16} />
+            {props.segments.map((seg, i) => {
+              const frac = Math.max(0, seg.value) / total;
+              const dash = frac * c;
+              const el = (
+                <circle
+                  key={i}
+                  cx={70}
+                  cy={70}
+                  r={r}
+                  fill="none"
+                  stroke="var(--accent)"
+                  strokeOpacity={SHADES[i % SHADES.length]}
+                  strokeWidth={16}
+                  strokeDasharray={`${dash} ${c - dash}`}
+                  strokeDashoffset={-offset}
+                  transform="rotate(-90 70 70)"
+                />
+              );
+              offset += dash;
+              return el;
+            })}
+            {props.centerLabel ? (
+              <text x={70} y={74} textAnchor="middle" fontSize={12} fill="var(--muted)">
+                {props.centerLabel}
+              </text>
+            ) : null}
+          </svg>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 150, flex: 1 }}>
+            {props.segments.map((seg, i) => (
+              <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--text)' }}>
+                <span
+                  style={{
+                    width: 10,
+                    height: 10,
+                    borderRadius: 3,
+                    background: 'var(--accent)',
+                    opacity: SHADES[i % SHADES.length],
+                    flexShrink: 0,
+                  }}
+                />
+                <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {seg.label}
+                </span>
+                <span className="mono" style={{ color: 'var(--muted)', fontSize: 11.5 }}>
+                  {Math.round((Math.max(0, seg.value) / total) * 100)}%
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  },
+});
+
+const LineChart = defineComponent({
+  name: 'LineChart',
+  description: 'A line chart for trends over time. labels and values must have equal length.',
+  props: z.object({
+    title: z.string().optional().describe('Optional chart title'),
+    labels: z.array(z.string()).describe('X-axis labels'),
+    values: z.array(z.number()).describe('Y values'),
+  }),
+  component: ({ props }) => {
+    const n = Math.max(props.values.length, 2);
+    const max = Math.max(1, ...props.values);
+    const min = Math.min(0, ...props.values);
+    const W = 560;
+    const H = 220;
+    const padL = 30;
+    const padR = 14;
+    const padT = 16;
+    const padB = 30;
+    const x = (i: number) => padL + (i * (W - padL - padR)) / (n - 1);
+    const y = (v: number) => H - padB - ((v - min) / Math.max(1e-6, max - min)) * (H - padT - padB);
+    const pts = props.values.map((v, i) => `${x(i)},${y(v)}`).join(' ');
+    return (
+      <div style={card}>
+        {props.title ? <div style={{ fontWeight: 600, marginBottom: 8, color: 'var(--text)' }}>{props.title}</div> : null}
+        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', display: 'block' }} role="img" aria-label={props.title ?? 'line chart'}>
+          {[0.25, 0.5, 0.75].map(f => (
+            <line key={f} x1={padL} x2={W - padR} y1={padT + f * (H - padT - padB)} y2={padT + f * (H - padT - padB)} stroke="var(--line)" strokeWidth={1} />
+          ))}
+          <polyline points={pts} fill="none" stroke="var(--accent)" strokeWidth={2.5} strokeLinejoin="round" strokeLinecap="round" />
+          {props.values.map((v, i) => (
+            <g key={i}>
+              <circle cx={x(i)} cy={y(v)} r={3.5} fill="var(--accent)" />
+              <text x={x(i)} y={H - 10} textAnchor="middle" fontSize={10.5} fill="var(--muted)">
+                {(props.labels[i] ?? '').slice(0, 12)}
+              </text>
+            </g>
+          ))}
+        </svg>
+      </div>
+    );
+  },
+});
+
+const Progress = defineComponent({
+  name: 'Progress',
+  description: 'A list of labelled progress bars. value is the filled amount, max is the full amount (default 100).',
+  props: z.object({
+    title: z.string().optional().describe('Optional title'),
+    items: z
+      .array(
+        z.object({
+          label: z.string().describe('Row label'),
+          value: z.number().describe('Filled amount'),
+          max: z.number().optional().describe('Full amount (default 100)'),
+          display: z.string().optional().describe('Text shown at the right, e.g. "72%"'),
+        }),
+      )
+      .describe('Progress rows'),
+  }),
+  component: ({ props }) => (
+    <div style={card}>
+      {props.title ? <div style={{ fontWeight: 600, marginBottom: 8, color: 'var(--text)' }}>{props.title}</div> : null}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {props.items.map((it, i) => {
+          const max = it.max && it.max > 0 ? it.max : 100;
+          const pct = Math.max(0, Math.min(100, (it.value / max) * 100));
+          return (
+            <div key={i}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, marginBottom: 4, color: 'var(--text)' }}>
+                <span>{it.label}</span>
+                <span className="mono" style={{ color: 'var(--muted)', fontSize: 11.5 }}>
+                  {it.display ?? `${Math.round(pct)}%`}
+                </span>
+              </div>
+              <div style={{ height: 8, borderRadius: 999, background: 'var(--line)', overflow: 'hidden' }}>
+                <div style={{ height: '100%', width: `${pct}%`, borderRadius: 999, background: 'var(--accent)' }} />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  ),
+});
+
+const Badges = defineComponent({
+  name: 'Badges',
+  description: 'A row of small tag pills (skills, topics, keywords).',
+  props: z.object({ items: z.array(z.string()).describe('Badge labels') }),
+  component: ({ props }) => (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+      {props.items.map((t, i) => (
+        <span
+          key={i}
+          style={{
+            fontSize: 12,
+            padding: '3px 10px',
+            borderRadius: 999,
+            border: '1px solid var(--line)',
+            background: 'var(--panel-2)',
+            color: 'var(--text)',
+          }}
+        >
+          {t}
+        </span>
+      ))}
+    </div>
+  ),
+});
+
+const KeyValue = defineComponent({
+  name: 'KeyValue',
+  description: 'A compact label/value fact list (specs, details, metadata).',
+  props: z.object({
+    title: z.string().optional().describe('Optional title'),
+    items: z
+      .array(z.object({ label: z.string().describe('Field label'), value: z.string().describe('Field value') }))
+      .describe('Label/value pairs'),
+  }),
+  component: ({ props }) => (
+    <div style={card}>
+      {props.title ? <div style={{ fontWeight: 600, marginBottom: 8, color: 'var(--text)' }}>{props.title}</div> : null}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {props.items.map((it, i) => (
+          <div key={i} style={{ display: 'flex', gap: 12, fontSize: 13, borderBottom: i === props.items.length - 1 ? 'none' : '1px solid var(--line)', paddingBottom: 6 }}>
+            <span style={{ color: 'var(--muted)', minWidth: 110, flexShrink: 0 }}>{it.label}</span>
+            <span style={{ color: 'var(--text)', fontWeight: 500 }}>{it.value}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  ),
+});
+
+const Steps = defineComponent({
+  name: 'Steps',
+  description: 'A numbered step-by-step or timeline list.',
+  props: z.object({
+    title: z.string().optional().describe('Optional title'),
+    items: z.array(z.string()).describe('Step texts in order'),
+  }),
+  component: ({ props }) => (
+    <div style={card}>
+      {props.title ? <div style={{ fontWeight: 600, marginBottom: 10, color: 'var(--text)' }}>{props.title}</div> : null}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {props.items.map((it, i) => (
+          <div key={i} style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+            <span
+              style={{
+                width: 22,
+                height: 22,
+                borderRadius: '50%',
+                background: 'var(--accent)',
+                color: 'var(--accent-on)',
+                fontSize: 11.5,
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >
+              {i + 1}
+            </span>
+            <span style={{ fontSize: 13.5, color: 'var(--text)', lineHeight: 1.55, paddingTop: 1 }}>{it}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  ),
+});
+
+const List = defineComponent({
+  name: 'List',
+  description: 'A bulleted list of short items.',
+  props: z.object({ items: z.array(z.string()).describe('List items') }),
+  component: ({ props }) => (
+    <ul style={{ ...card, margin: 0, paddingLeft: 26, display: 'flex', flexDirection: 'column', gap: 6 }}>
+      {props.items.map((it, i) => (
+        <li key={i} style={{ fontSize: 13.5, color: 'var(--text)', lineHeight: 1.55 }}>{it}</li>
+      ))}
+    </ul>
+  ),
+});
+
+const Quote = defineComponent({
+  name: 'Quote',
+  description: 'A quoted passage with an optional source.',
+  props: z.object({ text: z.string().describe('Quoted text'), author: z.string().optional().describe('Source/author') }),
+  component: ({ props }) => (
+    <blockquote style={{ ...card, borderLeft: '3px solid var(--accent)', fontStyle: 'italic', color: 'var(--text)', fontSize: 14 }}>
+      <div style={{ whiteSpace: 'pre-wrap' }}>{props.text}</div>
+      {props.author ? <div style={{ marginTop: 6, fontSize: 12, color: 'var(--muted)' }}>— {props.author}</div> : null}
+    </blockquote>
+  ),
+});
+
+const Checklist = defineComponent({
+  name: 'Checklist',
+  description: 'A checklist with done/pending items.',
+  props: z.object({
+    title: z.string().optional().describe('Optional title'),
+    items: z.array(z.object({ text: z.string().describe('Item text'), done: z.boolean().optional().describe('Completed?') })).describe('Checklist items'),
+  }),
+  component: ({ props }) => (
+    <div style={card}>
+      {props.title ? <div style={{ fontWeight: 600, marginBottom: 8, color: 'var(--text)' }}>{props.title}</div> : null}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+        {props.items.map((it, i) => (
+          <div key={i} style={{ display: 'flex', alignItems: 'flex-start', gap: 9, fontSize: 13.5, color: 'var(--text)' }}>
+            <span
+              style={{
+                width: 16,
+                height: 16,
+                borderRadius: 5,
+                border: it.done ? 'none' : '1.5px solid var(--line-2)',
+                background: it.done ? 'var(--accent)' : 'transparent',
+                color: 'var(--accent-on)',
+                fontSize: 11,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+                marginTop: 2,
+              }}
+            >
+              {it.done ? '✓' : ''}
+            </span>
+            <span style={{ textDecoration: it.done ? 'line-through' : 'none', opacity: it.done ? 0.65 : 1 }}>{it.text}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  ),
+});
+
+const ImageBlock = defineComponent({
+  name: 'Image',
+  description: 'An image with optional caption. Use only with a real, publicly reachable image URL.',
+  props: z.object({
+    url: z.string().describe('Image URL'),
+    alt: z.string().optional().describe('Alt text'),
+    caption: z.string().optional().describe('Caption below the image'),
+  }),
+  component: ({ props }) => (
+    <figure style={{ ...card, padding: 8 }}>
+      <img src={props.url} alt={props.alt ?? ''} style={{ display: 'block', width: '100%', borderRadius: 10 }} />
+      {props.caption ? <figcaption style={{ fontSize: 12, color: 'var(--muted)', padding: '6px 4px 2px' }}>{props.caption}</figcaption> : null}
+    </figure>
+  ),
+});
+
+/* ------------------------------------------------------------------ */
 /* Interactive components                                              */
 /* ------------------------------------------------------------------ */
 
@@ -395,23 +729,61 @@ const Markdown = defineComponent({
   },
 });
 
+const LEAF_REFS = [
+  Callout.ref,
+  Stat.ref,
+  Table.ref,
+  BarChart.ref,
+  DonutChart.ref,
+  LineChart.ref,
+  Progress.ref,
+  Badges.ref,
+  KeyValue.ref,
+  Steps.ref,
+  List.ref,
+  Quote.ref,
+  Checklist.ref,
+  ImageBlock.ref,
+  Card.ref,
+  Form.ref,
+  ActionButton.ref,
+  Markdown.ref,
+];
+
+const Row = defineComponent({
+  name: 'Row',
+  description: 'Horizontal layout of components side by side (wraps on narrow screens).',
+  props: z.object({ children: z.array(z.union(LEAF_REFS as unknown as [any, ...any[]])).describe('Components laid out left to right') }),
+  component: ({ props, renderNode }) => (
+    <div style={{ display: 'flex', flexDirection: 'row', flexWrap: 'wrap', gap: 10, alignItems: 'stretch' }}>
+      {(props.children as unknown[]).map((child, i) => (
+        <div key={i} style={{ flex: '1 1 160px', minWidth: 0 }}>
+          {renderNode(child)}
+        </div>
+      ))}
+    </div>
+  ),
+});
+
+const Grid = defineComponent({
+  name: 'Grid',
+  description: 'Two-column card grid for dashboards / overviews.',
+  props: z.object({ children: z.array(z.union(LEAF_REFS as unknown as [any, ...any[]])).describe('Components arranged in a grid') }),
+  component: ({ props, renderNode }) => (
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
+      {(props.children as unknown[]).map((child, i) => (
+        <React.Fragment key={i}>{renderNode(child)}</React.Fragment>
+      ))}
+    </div>
+  ),
+});
+
 const Column = defineComponent({
   name: 'Column',
   description: 'Vertical stack layout. Wrap multiple components in root = Column([...]) so all of them render.',
   props: z.object({
     children: z
-      .array(
-        z.union([
-          Callout.ref,
-          Stat.ref,
-          Table.ref,
-          BarChart.ref,
-          Card.ref,
-          Form.ref,
-          ActionButton.ref,
-          Markdown.ref,
-        ]),
-      )
+      .array(z.union([...LEAF_REFS, Row.ref, Grid.ref] as unknown as [any, ...any[]]))
       .describe('Components stacked top to bottom'),
   }),
   component: ({ props, renderNode }) => (
@@ -424,7 +796,29 @@ const Column = defineComponent({
 });
 
 export const maverickLibrary: Library = createLibrary({
-  components: [Callout, Stat, Table, BarChart, Card, Form, ActionButton, Markdown, Column],
+  components: [
+    Callout,
+    Stat,
+    Table,
+    BarChart,
+    DonutChart,
+    LineChart,
+    Progress,
+    Badges,
+    KeyValue,
+    Steps,
+    List,
+    Quote,
+    Checklist,
+    ImageBlock,
+    Card,
+    Form,
+    ActionButton,
+    Markdown,
+    Row,
+    Grid,
+    Column,
+  ],
   root: 'Column',
 });
 
@@ -433,21 +827,23 @@ export const maverickLibrary: Library = createLibrary({
 /* ------------------------------------------------------------------ */
 
 const GENUI_EXAMPLES = [
-  'Show two stats:\n```openui-lang\ns1 = Stat("Users", "12.4k", "+8%")\ns2 = Stat("Revenue", "$48k", "+3%")\nroot = Column([s1, s2])\n```',
+  'Infographic dashboard:\n```openui-lang\nroot = Column([\n  Markdown("## Q3 performance"),\n  Grid([Stat("Revenue", "$48k", "+12%"), Stat("Users", "12.4k", "+8%"), Stat("Churn", "2.1%", "-0.4%")]),\n  DonutChart("Revenue by region", [{label: "North", value: 45}, {label: "South", value: 30}, {label: "West", value: 25}]),\n  Progress("Goals", [{label: "Revenue", value: 82, display: "82%"}, {label: "New users", value: 64, display: "64%"}]),\n  Steps("Plan", ["Audit current funnel", "Ship pricing test", "Review results"])\n])\n```',
+  'Comparison / decision cards:\n```openui-lang\nroot = Column([\n  Markdown("### Option A vs Option B"),\n  Row([Card("Option A", "Cheapest, fastest to ship. Less flexible."), Card("Option B", "More setup, but scales cleanly.")]),\n  Table(["Criteria", "A", "B"], [["Cost", "Low", "Medium"], ["Scale", "Limited", "High"]])\n])\n```',
   'Ask for an email address:\n```openui-lang\nroot = Column([Form("signup", [{name: "email", label: "Email", type: "text", required: true}], "Sign up")])\n```',
-  'Summary text beside a stat:\n```openui-lang\nroot = Column([Markdown("## Weekly summary"), Stat("Revenue", "$48k", "+3%")])\n```',
 ];
 
 /** System-prompt block teaching the model when and how to emit generative UI. */
 export function generateGenUiPrompt(): string {
   return maverickLibrary.prompt({
     preamble:
-      'You are a helpful assistant inside a desktop chat app. Your answers render as rich interactive UI inline in the chat.',
+      'You are a helpful assistant inside a desktop chat app. Your answers render as rich interactive UI inline in the chat — like ChatGPT canvas cards and infographics.',
     additionalRules: [
-      'Use UI components when the user asks for something visual or structured: tables, charts, dashboards, stats, summaries, or input forms.',
-      'Ordinary answers — explanations, code, debugging, instructions — stay plain markdown outside the fences. Do NOT wrap normal text in components.',
-      'Emit components inside ```openui-lang fenced blocks. Explanatory prose goes outside the fences as normal markdown.',
-      'Markdown(text) renders markdown inside a component layout — use it when prose must sit alongside stats or other components.',
+      'DEFAULT TO RICH UI. Whenever an answer contains structure — numbers/metrics, comparisons, trends, parts of a whole, steps, plans, checklists, summaries, options, pros/cons, or key facts — emit an infographic/dashboard of components instead of a wall of plain text.',
+      'When the user asks for an infographic, dashboard, report, overview, comparison, summary card, or "cards", ALWAYS answer with components. Put a short 1-2 sentence intro as normal markdown outside the fence, then the ```openui-lang block.',
+      'Pick the best components: Metric tiles = Stat; side-by-side = Row/Card or Grid; parts of a whole = DonutChart; trends = LineChart; comparisons = BarChart or Table; progress/goals = Progress; ordered steps = Steps; checklists = Checklist; specs/facts = KeyValue; tags = Badges; highlights = Callout; lists = List; quotes = Quote; interactive input = Form or ActionButton.',
+      'Use Grid([...]) for 2+ cards/metric tiles (dashboards) and Row([...]) for a quick side-by-side; Column([...]) stacks everything vertically as the root.',
+      'Ordinary conversational answers and code debugging stay plain markdown outside fences — do NOT force components into pure prose, but strip data out into cards when present.',
+      'Emit components inside ```openui-lang fenced blocks. Explanatory prose goes outside the fences as normal markdown. Markdown("...") renders markdown inside a component layout when prose must sit beside components.',
       'A single bare statement renders on its own; wrap two or more components in root = Column([...]). The statement named root is what renders.',
       'Form and ActionButton interactions arrive back as new user messages — continue the conversation from them naturally.',
       'Keep props short and factual. Never invent data: use values from the conversation or state clearly that figures are illustrative.',

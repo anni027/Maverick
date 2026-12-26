@@ -24,9 +24,25 @@ pub struct UsageSnapshot {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    /// Prompt tokens served from the provider's prefix cache (subset of
+    /// `prompt_tokens`). Drives the visible cache-hit rate.
+    pub cached_prompt_tokens: u64,
+    /// Prompt tokens the provider wrote into its cache this run.
+    pub cache_creation_prompt_tokens: u64,
     pub cost_usd: f64,
     pub turns: u32,
     pub segments: u32,
+}
+
+impl UsageSnapshot {
+    /// Share of prompt tokens served from cache (0.0..=1.0). `0.0` when no
+    /// prompt tokens were reported yet.
+    pub fn cache_hit_percent(&self) -> f64 {
+        if self.prompt_tokens == 0 {
+            return 0.0;
+        }
+        (self.cached_prompt_tokens as f64 / self.prompt_tokens as f64) * 100.0
+    }
 }
 
 /// Accumulates per-turn usage signals for one user message. Not `Clone` —
@@ -36,6 +52,8 @@ pub struct UsageLedger {
     prompt_tokens: u64,
     completion_tokens: u64,
     total_tokens: u64,
+    cached_prompt_tokens: u64,
+    cache_creation_prompt_tokens: u64,
     cost_ticks: i64,
     turns: u32,
     segments: u32,
@@ -64,6 +82,8 @@ impl UsageLedger {
                 // Backends that only fill prompt/completion still contribute.
                 u.prompt_tokens as u64 + u.completion_tokens as u64
             };
+            self.cached_prompt_tokens += u.cached_prompt_tokens as u64;
+            self.cache_creation_prompt_tokens += u.cache_creation_prompt_tokens as u64;
         }
         if let Some(t) = cost_usd_ticks.filter(|&t| t > 0) {
             self.cost_ticks = self.cost_ticks.saturating_add(t);
@@ -93,6 +113,12 @@ impl UsageLedger {
             .completion_tokens
             .saturating_add(other.completion_tokens);
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.cached_prompt_tokens = self
+            .cached_prompt_tokens
+            .saturating_add(other.cached_prompt_tokens);
+        self.cache_creation_prompt_tokens = self
+            .cache_creation_prompt_tokens
+            .saturating_add(other.cache_creation_prompt_tokens);
         self.cost_ticks = self.cost_ticks.saturating_add(other.cost_ticks);
         self.turns = self.turns.saturating_add(other.turns);
         self.segments = self.segments.max(other.segments);
@@ -137,6 +163,8 @@ impl UsageLedger {
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
             total_tokens: self.total_tokens,
+            cached_prompt_tokens: self.cached_prompt_tokens,
+            cache_creation_prompt_tokens: self.cache_creation_prompt_tokens,
             cost_usd: self.cost_usd(),
             turns: self.turns,
             segments: self.segments,
@@ -227,6 +255,23 @@ mod tests {
         ledger.record(Some(&usage(800, 0)), None);
         assert_eq!(ledger.check_spend_warning(1000), Some(80));
         assert!(!ledger.exceeds_cap(Some(0.5)));
+    }
+
+    #[test]
+    fn cache_tokens_accumulate_and_report_hit_percent() {
+        let mut ledger = UsageLedger::new();
+        let mut u = usage(1000, 100);
+        u.cached_prompt_tokens = 800;
+        u.cache_creation_prompt_tokens = 0;
+        ledger.record(Some(&u), None);
+        let snap = ledger.snapshot();
+        assert_eq!(snap.cached_prompt_tokens, 800);
+        assert!((snap.cache_hit_percent() - 80.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cache_hit_percent_is_zero_without_prompt_tokens() {
+        assert_eq!(UsageSnapshot::default().cache_hit_percent(), 0.0);
     }
 
     #[test]

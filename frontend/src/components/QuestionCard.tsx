@@ -157,11 +157,13 @@ export default function QuestionCard({ batch, answering, onAnswer }: QuestionCar
       }}
       style={{
         width: '100%',
-        border: '1px solid var(--line-2, var(--line))',
-        borderRadius: '16px',
-        background: 'var(--panel)',
-        boxShadow: '0 12px 32px rgba(0,0,0,0.35)',
-        padding: '14px 16px 10px',
+        border: '1px solid rgba(255, 255, 255, 0.55)',
+        borderRadius: '20px',
+        background: 'var(--panel-2)',
+        backdropFilter: 'blur(22px) saturate(1.15)',
+        WebkitBackdropFilter: 'blur(22px) saturate(1.15)',
+        boxShadow: '0 18px 40px -24px rgba(0,0,0,0.45)',
+        padding: '16px 18px 12px',
         display: 'flex',
         flexDirection: 'column',
         gap: '10px',

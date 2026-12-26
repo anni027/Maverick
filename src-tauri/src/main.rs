@@ -1,3 +1,6 @@
+// Hide the console window on Windows release builds (the app is a GUI).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 // Maverick main entry point - Tauri app
 fn main() -> anyhow::Result<()> {
     // Initialize tracing
@@ -34,6 +37,7 @@ fn main() -> anyhow::Result<()> {
             maverick_backend::commands::email_disconnect,
             maverick_backend::commands::email_send,
             maverick_backend::commands::list_sessions,
+            maverick_backend::commands::list_session_titles,
             maverick_backend::commands::delete_session,
             maverick_backend::commands::rename_session,
             maverick_backend::commands::get_session_messages,
@@ -56,6 +60,10 @@ fn main() -> anyhow::Result<()> {
             maverick_backend::commands::computer_disable,
             maverick_backend::commands::get_ui_config,
             maverick_backend::commands::set_ui_config,
+            maverick_backend::commands::fetch_link_context,
+            maverick_backend::commands::get_workspace_access,
+            maverick_backend::commands::set_workspace_access,
+            maverick_backend::commands::stage_attachment,
             maverick_backend::commands::set_context_config,
             maverick_backend::commands::get_budget_config,
             maverick_backend::commands::set_budget_config,

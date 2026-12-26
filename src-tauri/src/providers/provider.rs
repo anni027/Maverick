@@ -74,6 +74,19 @@ pub trait Provider: Send + Sync {
         drop(delta_tx);
         self.complete(request).await
     }
+
+    /// Like [`complete_streaming`](Self::complete_streaming), but also forwards
+    /// the provider's reasoning channel into `reasoning_tx` as it arrives.
+    /// The default ignores reasoning (and drops the sender) and delegates.
+    async fn complete_streaming_with_reasoning(
+        &self,
+        request: ConversationRequest,
+        delta_tx: mpsc::UnboundedSender<String>,
+        reasoning_tx: mpsc::UnboundedSender<String>,
+    ) -> Result<ConversationResponse> {
+        drop(reasoning_tx);
+        self.complete_streaming(request, delta_tx).await
+    }
 }
 
 /// Poison-tolerant lock: a panic in an unrelated task must not disable
@@ -82,10 +95,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Forwards assistant-text deltas from a sampler's event rail to the
-/// per-request receivers registered by the streaming providers.
+/// Per-request delta receivers: the visible answer text and the model's
+/// reasoning channel (when the provider streams one).
+#[derive(Default, Clone)]
+pub(crate) struct DeltaSinks {
+    pub text: Option<mpsc::UnboundedSender<String>>,
+    pub reasoning: Option<mpsc::UnboundedSender<String>>,
+}
+
+/// Forwards assistant-text and reasoning deltas from a sampler's event rail
+/// to the per-request receivers registered by the streaming providers.
 pub(crate) struct DeltaPump {
-    sinks: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    sinks: Arc<Mutex<HashMap<String, DeltaSinks>>>,
 }
 
 impl DeltaPump {
@@ -94,22 +115,34 @@ impl DeltaPump {
     /// the sampler's `let _ =` sends then fail like the discard rail they
     /// replaced, costing only streaming in contexts that could not drive it.
     pub(crate) fn attach(mut rx: mpsc::UnboundedReceiver<SamplingEvent>) -> Self {
-        let sinks: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let sinks: Arc<Mutex<HashMap<String, DeltaSinks>>> = Arc::new(Mutex::new(HashMap::new()));
         if tokio::runtime::Handle::try_current().is_ok() {
             let task_sinks = sinks.clone();
             tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
                     if let SamplingEvent::ChannelToken {
                         request_id,
-                        channel: SamplingChannel::Text,
+                        channel,
                         text,
                         ..
                     } = event
                     {
-                        let _ = lock(&task_sinks)
-                            .get(request_id.as_str())
-                            .map(|tx| tx.send(text));
+                        let guard = lock(&task_sinks);
+                        let Some(sinks) = guard.get(request_id.as_str()) else {
+                            continue;
+                        };
+                        match channel {
+                            SamplingChannel::Text => {
+                                if let Some(tx) = &sinks.text {
+                                    let _ = tx.send(text);
+                                }
+                            }
+                            SamplingChannel::Reasoning => {
+                                if let Some(tx) = &sinks.reasoning {
+                                    let _ = tx.send(text);
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -117,8 +150,8 @@ impl DeltaPump {
         Self { sinks }
     }
 
-    pub(crate) fn register(&self, request_id: &str, tx: mpsc::UnboundedSender<String>) {
-        lock(&self.sinks).insert(request_id.to_string(), tx);
+    pub(crate) fn register(&self, request_id: &str, sinks: DeltaSinks) {
+        lock(&self.sinks).insert(request_id.to_string(), sinks);
     }
 
     pub(crate) fn unregister(&self, request_id: &str) {
@@ -135,8 +168,8 @@ pub(crate) struct PumpGuard<'a> {
 }
 
 impl<'a> PumpGuard<'a> {
-    pub(crate) fn register(pump: &'a DeltaPump, request_id: &str, tx: mpsc::UnboundedSender<String>) -> Self {
-        pump.register(request_id, tx);
+    pub(crate) fn register(pump: &'a DeltaPump, request_id: &str, sinks: DeltaSinks) -> Self {
+        pump.register(request_id, sinks);
         Self {
             pump,
             request_id: request_id.to_string(),

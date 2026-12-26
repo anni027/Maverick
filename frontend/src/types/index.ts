@@ -56,7 +56,7 @@ export type AgentEventType =
   | { type: 'TurnCompleted' }
   | { type: 'BudgetWarning'; remaining: number }
   | { type: 'SegmentBoundary'; segment: number; max_segments: number }
-  | { type: 'UsageUpdated'; segment: number; turn: number; prompt_tokens: number; completion_tokens: number; total_tokens: number; cost_usd: number }
+  | { type: 'UsageUpdated'; segment: number; turn: number; prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_prompt_tokens: number; cache_hit_percent: number; cost_usd: number }
   | { type: 'SpendWarning'; percent_used: number; total_tokens: number; budget_tokens: number }
   | { type: 'Cancelled'; segment: number }
   | { type: 'SpendCapReached'; spent_usd: number; cap_usd: number }
@@ -99,7 +99,7 @@ export interface UiConfig {
 
 /** Fallback used before `get_ui_config` resolves, and to fill missing fields. */
 export const DEFAULT_UI_CONFIG: UiConfig = {
-  theme: 'dark',
+  theme: 'light',
   show_tool_calls: true,
   auto_scroll: true,
   compact_mode: false,

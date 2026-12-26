@@ -1,9 +1,11 @@
 import React, { useState, useRef, useEffect } from 'react';
 import ApertureLogo from './ApertureLogo';
-import { PlusIcon, CheckIcon, PanelIcon, SettingsIcon, EditIcon, TrashIcon } from './icons';
+import { PlusIcon, CheckIcon, PanelIcon, SettingsIcon, EditIcon, TrashIcon, FolderIcon } from './icons';
 
 interface SessionSidebarProps {
   sessions: string[];
+  /** id -> title recorded from each chat's first prompt. */
+  titles?: Record<string, string>;
   currentSession: string;
   onSelect: (id: string) => void;
   onNew: () => void;
@@ -11,6 +13,8 @@ interface SessionSidebarProps {
   onRename: (oldId: string, newId: string) => void;
   onOpenSettings: () => void;
   onToggleSidebar: () => void;
+  onToggleWorkspace?: () => void;
+  workspaceOpen?: boolean;
 }
 
 /// Group sessions by recency. Session ids embed a millisecond timestamp
@@ -41,6 +45,7 @@ function groupSessions(sessions: string[]): { label: string; items: string[] }[]
 
 export default function SessionSidebar({
   sessions,
+  titles,
   currentSession,
   onSelect,
   onNew,
@@ -48,6 +53,8 @@ export default function SessionSidebar({
   onRename,
   onOpenSettings,
   onToggleSidebar,
+  onToggleWorkspace,
+  workspaceOpen = false,
 }: SessionSidebarProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
@@ -267,7 +274,7 @@ export default function SessionSidebar({
           }}
         >
           <span
-            title={id}
+            title={titles?.[id] || id}
             style={{
               fontSize: '13px',
               whiteSpace: 'nowrap',
@@ -278,7 +285,7 @@ export default function SessionSidebar({
               color: selected ? 'var(--text)' : 'inherit',
             }}
           >
-            {id}
+            {titles?.[id] || id}
           </span>
         </button>
 
@@ -337,23 +344,27 @@ export default function SessionSidebar({
   const groups = groupSessions(sessions);
 
   return (
-    <aside style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, background: 'var(--panel-2)' }}>
+    <aside style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, background: 'transparent', padding: '10px' }}>
       {/* Brand & collapse header */}
-      <div
-        style={{
-          height: 48,
-          padding: '0 12px',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexShrink: 0,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: '4px' }}>
-          <ApertureLogo size={20} />
-          <span style={{ fontWeight: 600, fontSize: '14px', letterSpacing: '-0.02em', color: 'var(--text)' }}>
-            Maverick
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 6px 14px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span
+            style={{
+              width: 34, height: 34, borderRadius: 12, background: 'var(--panel-3)',
+              border: '1px solid var(--line)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+              boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.5)',
+            }}
+          >
+            <ApertureLogo size={20} />
           </span>
+          <div style={{ lineHeight: 1.15 }}>
+            <div style={{ fontWeight: 650, fontSize: '14px', letterSpacing: '-0.02em', color: 'var(--text)' }}>
+              Maverick
+            </div>
+            <div className="mono" style={{ fontSize: '9.5px', color: 'var(--faint)', letterSpacing: '0.08em', textTransform: 'uppercase' }}>
+              Agent workspace
+            </div>
+          </div>
         </div>
 
         <button
@@ -361,57 +372,60 @@ export default function SessionSidebar({
           onClick={onToggleSidebar}
           aria-label="Close sidebar"
           title="Close sidebar"
-          style={{ color: 'var(--muted)', borderRadius: '8px', padding: '6px' }}
+          style={{ color: 'var(--muted)', padding: '6px' }}
         >
-          <PanelIcon size={16} />
+          <PanelIcon size={15} />
         </button>
       </div>
 
-      {/* New chat button */}
-      <div style={{ padding: '4px 10px 8px' }}>
+      {/* New chat */}
+      <div style={{ padding: '0 2px 12px' }}>
+        <button type="button" onClick={onNew} className="mv-new-chat">
+          <PlusIcon size={15} />
+          <span>New chat</span>
+        </button>
+      </div>
+
+      {/* Quick nav */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, padding: '0 2px 12px' }}>
         <button
           type="button"
-          onClick={onNew}
-          style={{
-            width: '100%',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            background: 'var(--panel)',
-            border: '1px solid var(--line)',
-            color: 'var(--text)',
-            borderRadius: '8px',
-            padding: '8px 12px',
-            fontSize: '13px',
-            fontWeight: 500,
-            cursor: 'pointer',
-            transition: 'all .12s ease',
-          }}
-          className="hover:bg-[var(--control-hover)]"
+          className="mv-nav-item"
+          data-active={workspaceOpen ? '' : undefined}
+          onClick={onToggleWorkspace}
         >
-          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <PlusIcon size={14} />
-            <span>New chat</span>
-          </span>
+          <FolderIcon size={15} />
+          <span style={{ flex: 1 }}>Workspace</span>
+          <span className="mono" style={{ fontSize: '9.5px', color: 'var(--faint)' }}>{workspaceOpen ? 'on' : 'off'}</span>
+        </button>
+        <button type="button" className="mv-nav-item" onClick={onOpenSettings}>
+          <SettingsIcon size={15} />
+          <span>Settings</span>
         </button>
       </div>
 
+      <div style={{ padding: '0 10px' }}>
+        <div style={{ height: 1, background: 'var(--line)' }} />
+      </div>
 
       {/* Grouped history */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: '6px 8px 12px' }}>
+      <div style={{ flex: 1, overflowY: 'auto', padding: '12px 4px 12px' }}>
         {groups.length === 0 ? (
           <div style={{ padding: '32px 12px', textAlign: 'center' }}>
             <div style={{ fontSize: '13px', color: 'var(--muted)' }}>
               No chats yet
             </div>
+            <div className="mono" style={{ fontSize: '10.5px', color: 'var(--faint)', marginTop: 4 }}>
+              Start one above
+            </div>
           </div>
         ) : (
           groups.map(group => (
             <div key={group.label} style={{ marginBottom: 16 }}>
-              <div style={{ padding: '6px 10px 4px', fontSize: '11px', fontWeight: 600, color: 'var(--faint)', letterSpacing: '0.02em' }}>
+              <div style={{ padding: '6px 10px 6px', fontSize: '10px', fontWeight: 650, color: 'var(--faint)', letterSpacing: '0.08em', textTransform: 'uppercase' }}>
                 {group.label}
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                 {group.items.map(renderRow)}
               </div>
             </div>
@@ -420,27 +434,27 @@ export default function SessionSidebar({
       </div>
 
       {/* Footer — user + settings */}
-      <div style={{ padding: '8px 10px', borderTop: '1px solid var(--line)', background: 'var(--panel-2)' }}>
+      <div style={{ padding: '8px 2px 2px' }}>
         <div
           style={{
             display: 'flex',
             alignItems: 'center',
             gap: 10,
-            padding: '6px 8px',
-            borderRadius: 8,
+            padding: '8px 10px',
+            borderRadius: 14,
+            border: '1px solid var(--line)',
+            background: 'var(--panel-3)',
           }}
-          className="hover:bg-[var(--control-hover)] transition-colors"
         >
           <div
             style={{
               width: 28,
               height: 28,
               borderRadius: '50%',
-              background: 'var(--panel)',
-              color: 'var(--text)',
-              border: '1px solid var(--line)',
+              background: 'var(--accent-gradient)',
+              color: 'var(--accent-on)',
               fontSize: 11,
-              fontWeight: 600,
+              fontWeight: 700,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -450,16 +464,17 @@ export default function SessionSidebar({
             OP
           </div>
           <div style={{ minWidth: 0, flex: 1, lineHeight: 1.2 }}>
-            <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text)' }}>Operator</div>
+            <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text)' }}>Operator</div>
+            <div className="mono" style={{ fontSize: 9.5, color: 'var(--faint)' }}>local session</div>
           </div>
           <button
             className="btn-ghost btn-ico"
             onClick={onOpenSettings}
             aria-label="Settings"
             title="Settings"
-            style={{ color: 'var(--muted)', borderRadius: '6px', padding: '5px' }}
+            style={{ color: 'var(--muted)', padding: '5px', width: 30, height: 30 }}
           >
-            <SettingsIcon size={15} />
+            <SettingsIcon size={14} />
           </button>
         </div>
       </div>

@@ -604,25 +604,26 @@ export default function Settings({ isOpen, onClose, sessionId, providers, curren
   if(!isOpen) return null;
 
   return (
-    <div style={{position:'fixed', inset:0, background:'rgba(0,0,0,0.45)', backdropFilter:'blur(8px)', display:'flex', alignItems:'center', justifyContent:'center', zIndex:100, padding:'16px'}}>
-      <div ref={panelRef} onClick={e=>e.stopPropagation()} style={{width: panelSize ? `${panelSize.w}px` : '100%', maxWidth:'min(960px, calc(100vw - 32px))', minWidth:'340px', height: panelSize ? `${panelSize.h}px` : undefined, maxHeight:'calc(100vh - 32px)', minHeight:'360px', position:'relative', display:'flex', flexDirection:'column', background:'var(--panel)', border:'1px solid var(--line)', borderRadius:'16px', overflow:'hidden'}}>
-        <div style={{padding:'16px 20px', borderBottom:'1px solid var(--line)', display:'flex', justifyContent:'space-between', alignItems:'center'}}>
+    <div style={{position:'fixed', inset:0, background:'rgba(0, 0, 0, 0.40)', backdropFilter:'blur(10px)', display:'flex', alignItems:'center', justifyContent:'center', zIndex:100, padding:'16px'}}>
+      <div ref={panelRef} onClick={e=>e.stopPropagation()} style={{width: panelSize ? `${panelSize.w}px` : '100%', maxWidth:'min(960px, calc(100vw - 32px))', minWidth:'340px', height: panelSize ? `${panelSize.h}px` : undefined, maxHeight:'calc(100vh - 32px)', minHeight:'360px', position:'relative', display:'flex', flexDirection:'column', background:'var(--surface)', border:'1px solid var(--line)', borderRadius:'28px', overflow:'hidden', boxShadow:'0 40px 80px -40px rgba(0,0,0,0.40), inset 0 1px 0 rgba(255,255,255,0.5)'}}>
+        <div style={{padding:'18px 22px', borderBottom:'1px solid var(--line)', display:'flex', justifyContent:'space-between', alignItems:'center', background:'var(--panel-2)'}}>
           <div>
-            <div style={{fontWeight:600, fontSize:'14px'}}>Settings</div>
-            <div className="mono" style={{fontSize:'11px', color:'var(--muted)'}}>Manage providers and MCP servers</div>
+            <div style={{fontWeight:650, fontSize:'15px', letterSpacing:'-0.01em'}}>Settings</div>
+            <div className="mono" style={{fontSize:'11px', color:'var(--muted)'}}>Manage providers, tools and interface</div>
           </div>
           <button className="btn-ghost btn-ico" onClick={onClose} aria-label="Close" style={{borderRadius:'999px'}}>
             <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M2 2 L10 10 M10 2 L2 10"/></svg>
           </button>
         </div>
 
-        <div style={{display:'flex', borderBottom:'1px solid var(--line)', padding:'0 8px', gap:'4px', overflowX:'auto'}}>
+        <div style={{display:'flex', borderBottom:'1px solid var(--line)', padding:'0 12px', gap:'6px', overflowX:'auto', background:'var(--panel-2)'}}>
           {(['providers','computer','mcp','skills','ui','context','memory','email','status'] as const).map(tab=>(
             <button key={tab} onClick={()=>setActiveTab(tab)} style={{
               flex:1, padding:'8px', borderRadius:'999px', border:'none', whiteSpace:'nowrap',
-              background: activeTab===tab ? 'var(--text)' : 'transparent',
-              color: activeTab===tab ? 'var(--bg)' : 'var(--muted)',
-              fontSize:'12px', margin:'8px 0'
+              background: activeTab===tab ? 'var(--accent-gradient)' : 'transparent',
+              color: activeTab===tab ? 'var(--accent-on)' : 'var(--muted)',
+              fontSize:'12px', margin:'8px 0', fontWeight: activeTab===tab ? 600 : 500,
+              boxShadow: activeTab===tab ? '0 8px 18px -14px rgba(0,0,0,0.25)' : 'none',
             }}>
               {tab === 'providers' ? 'Providers' : tab === 'computer' ? 'Computer' : tab === 'mcp' ? 'MCP' : tab === 'skills' ? 'Skills' : tab === 'context' ? 'Context' : tab === 'memory' ? 'Memory' : tab === 'email' ? 'Email' : tab === 'ui' ? 'Interface' : 'Status'}
             </button>

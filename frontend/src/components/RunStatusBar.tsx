@@ -9,6 +9,8 @@ export interface RunStatusData {
   lastActivityAt: number;
   totalTokens: number;
   costUsd: number;
+  /** Share of prompt tokens served from the provider prefix cache (0-100). */
+  cacheHitPercent: number;
   lastTool: string | null;
   capUsd: number | null;
   finished: boolean;
@@ -100,6 +102,14 @@ export default function RunStatusBar({
         {fmtTokens(status.totalTokens)} tokens · {fmtUsd(status.costUsd)}
         {status.capUsd != null ? ` / ${fmtUsd(status.capUsd)} cap` : ''}
       </span>
+      {status.cacheHitPercent > 0 && (
+        <>
+          <span style={{ color: 'var(--faint)' }}>·</span>
+          <span title="Share of prompt tokens served from the provider prefix cache">
+            {Math.round(status.cacheHitPercent)}% cached
+          </span>
+        </>
+      )}
       <span style={{ color: 'var(--faint)', marginLeft: 'auto' }}>{summary ?? activity}</span>
     </div>
   );

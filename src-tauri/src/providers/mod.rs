@@ -10,11 +10,13 @@
 //! [`ToolCall`](xai_grok_sampling_types::ToolCall)) out.
 
 pub mod anthropic;
+pub mod catalog;
 pub mod openai;
 pub mod provider;
 pub mod registry;
 
 pub use anthropic::AnthropicProvider;
+pub use catalog::{ModelProfile, model_profile};
 pub use openai::OpenAiProvider;
 pub use provider::{
     Provider, ProviderCapabilities, ProviderConfig, ProviderInfo, ProviderInfoDto, ProviderKind,
@@ -101,14 +103,16 @@ pub fn create_provider(
         return None;
     }
     match id {
-        "openai" => Some(Arc::new(OpenAiProvider::new(api_key, base, mdl))),
+        // Built-in OpenAI uses the Responses API (prompt caching + cache key);
+        // custom OpenAI-compatible servers stay on ChatCompletions.
+        "openai" => Some(Arc::new(OpenAiProvider::new(api_key, base, mdl, true))),
         "anthropic" => Some(Arc::new(AnthropicProvider::new(api_key, base, mdl))),
         _ => {
             if effective_kind == "anthropic" {
                 Some(Arc::new(AnthropicProvider::new(api_key, base, mdl)))
             } else {
                 // Custom OpenAI-compatible (e.g. ollama, together, groq, local)
-                Some(Arc::new(OpenAiProvider::new(api_key, base, mdl)))
+                Some(Arc::new(OpenAiProvider::new(api_key, base, mdl, false)))
             }
         }
     }

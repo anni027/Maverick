@@ -22,7 +22,7 @@ export default {
         foreground: 'var(--text)',
         card: { DEFAULT: 'var(--panel)', foreground: 'var(--text)' },
         popover: { DEFAULT: 'var(--panel-2)', foreground: 'var(--text)' },
-        primary: { DEFAULT: 'var(--accent)', foreground: '#000000' },
+        primary: { DEFAULT: 'var(--accent)', foreground: 'var(--accent-on)' },
         secondary: { DEFAULT: 'var(--panel-3)', foreground: 'var(--text)' },
         muted: { DEFAULT: 'var(--panel-2)', foreground: 'var(--muted)' },
         accent: {

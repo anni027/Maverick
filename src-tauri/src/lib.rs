@@ -13,6 +13,7 @@ pub mod compaction;
 pub mod config;
 pub mod duckduckgo;
 pub mod email;
+pub mod links;
 pub mod mcp;
 pub mod memory;
 pub mod prompts;
@@ -38,7 +39,7 @@ pub use compaction::{
 };
 pub use config::{
     BudgetConfig, ConfigManager, ConfigSnapshot, ContextConfig, InteractionConfig, MaverickConfig,
-    McpServerConfig, MemoryConfig, MemoryScope, UiConfig,
+    McpServerConfig, MemoryConfig, MemoryScope, UiConfig, WorkspaceAccess,
 };
 pub use memory::{MemoryFileScope, MemoryStats, MemoryStore};
 pub use prompts::{AUTOMATION_BUDGET_REMINDER, AUTOMATION_SYSTEM_ADDENDUM};

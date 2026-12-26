@@ -237,6 +237,47 @@ impl ChatPersistence for JsonlChatPersistence {
     }
 }
 
+/// Derive a session title from the first user prompt: the first meaningful
+/// line (attachment blocks and fenced content skipped), collapsed whitespace,
+/// clipped to a word boundary at 56 characters.
+pub fn derive_session_title(text: &str) -> String {
+    const MAX_CHARS: usize = 56;
+    let mut in_fence = false;
+    let mut chosen: Option<&str> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if line.starts_with("[Attached file:") || line.starts_with("[Attached image:") {
+            continue;
+        }
+        chosen = Some(line);
+        break;
+    }
+    let line = chosen.unwrap_or_else(|| text.trim());
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "New chat".to_string();
+    }
+    if collapsed.chars().count() <= MAX_CHARS {
+        return collapsed;
+    }
+    let cut: String = collapsed.chars().take(MAX_CHARS).collect();
+    let cut = match cut.rfind(' ') {
+        Some(idx) if idx > MAX_CHARS / 2 => cut[..idx].to_string(),
+        _ => cut,
+    };
+    format!("{}…", cut.trim_end())
+}
+
 /// Session ids become directory names under `sessions/`, so reject anything
 /// that could escape that root — `..`, separators, or an empty id.
 pub fn validate_session_id(id: &str) -> Result<()> {
@@ -358,6 +399,74 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Path of the sidecar title map (`session id -> display title`).
+    fn titles_path(&self) -> PathBuf {
+        self.app_data_dir.join("session_titles.json")
+    }
+
+    fn load_titles(&self) -> HashMap<String, String> {
+        std::fs::read_to_string(self.titles_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_titles(&self, titles: &HashMap<String, String>) -> Result<()> {
+        std::fs::write(
+            self.titles_path(),
+            serde_json::to_string_pretty(titles)?,
+        )?;
+        Ok(())
+    }
+
+    /// All recorded session titles (`id -> title`).
+    pub fn titles(&self) -> HashMap<String, String> {
+        self.load_titles()
+    }
+
+    /// Record `title` for `session_id` only if the session has no title yet.
+    /// Called on the first user message so a fresh chat is named from the
+    /// prompt instead of `session-<timestamp>`.
+    pub fn set_title_if_absent(&self, session_id: &str, title: &str) -> Result<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(());
+        }
+        let mut titles = self.load_titles();
+        if titles
+            .get(session_id)
+            .is_some_and(|existing| !existing.trim().is_empty())
+        {
+            return Ok(());
+        }
+        titles.insert(session_id.to_string(), title.to_string());
+        self.save_titles(&titles)
+    }
+
+    /// Explicitly set (or overwrite) a session title.
+    pub fn set_title(&self, session_id: &str, title: &str) -> Result<()> {
+        let mut titles = self.load_titles();
+        titles.insert(session_id.to_string(), title.trim().to_string());
+        self.save_titles(&titles)
+    }
+
+    /// Drop a session's title (used when the session is deleted).
+    pub fn remove_title(&self, session_id: &str) {
+        let mut titles = self.load_titles();
+        if titles.remove(session_id).is_some() {
+            let _ = self.save_titles(&titles);
+        }
+    }
+
+    /// Carry a session's title across a rename (old id -> new id).
+    pub fn rename_title(&self, old_id: &str, new_id: &str) {
+        let mut titles = self.load_titles();
+        if let Some(title) = titles.remove(old_id) {
+            titles.insert(new_id.to_string(), title);
+            let _ = self.save_titles(&titles);
+        }
+    }
+
     /// Rename a session directory on disk.
     pub fn rename_session(&self, old_id: &str, new_id: &str) -> Result<()> {
         if old_id == new_id {
@@ -390,6 +499,41 @@ mod tests {
     use super::*;
     use std::path::Path;
     use xai_chat_state::persistence::ChatPersistence;
+
+    #[test]
+    fn derive_title_from_first_prompt_line() {
+        assert_eq!(derive_session_title("fix the login bug"), "fix the login bug");
+        assert_eq!(
+            derive_session_title("[Attached file: notes.md]\n```\ncode\n```\n\nbuild a dashboard"),
+            "build a dashboard"
+        );
+        assert_eq!(derive_session_title("   "), "New chat");
+    }
+
+    #[test]
+    fn derive_title_clips_on_a_word_boundary() {
+        let long = "a".repeat(30) + " " + &"b".repeat(60);
+        let title = derive_session_title(&long);
+        assert!(title.ends_with('…'));
+        assert!(title.chars().count() <= 57);
+        assert!(!title.trim_end_matches('…').ends_with(' '));
+    }
+
+    #[test]
+    fn titles_round_trip_and_rename() {
+        let dir = temp_app("titles");
+        let manager = SessionManager::new(dir.clone()).unwrap();
+        manager.set_title_if_absent("session-1", "first prompt").unwrap();
+        // A second call never overwrites an existing title.
+        manager.set_title_if_absent("session-1", "later prompt").unwrap();
+        assert_eq!(manager.titles().get("session-1").map(String::as_str), Some("first prompt"));
+        manager.rename_title("session-1", "session-2");
+        assert!(manager.titles().get("session-1").is_none());
+        assert_eq!(manager.titles().get("session-2").map(String::as_str), Some("first prompt"));
+        manager.remove_title("session-2");
+        assert!(manager.titles().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn temp_app(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir()

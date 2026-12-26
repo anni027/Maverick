@@ -16,4 +16,9 @@ protoc_dist/
 .DS_Store
 workspace/
 **/workspace/
+.playwright-mcp/
+**/.playwright-mcp/
 
+
+# Local tool scratch (screenshots, captures)
+.freepi/

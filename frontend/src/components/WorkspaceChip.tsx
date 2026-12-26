@@ -24,16 +24,19 @@ export default function WorkspaceChip({ sessionId }: { sessionId: string }) {
   const [openMenu, setOpenMenu] = useState(false);
   const [manual, setManual] = useState('');
   const [busy, setBusy] = useState(false);
+  const [access, setAccess] = useState<'workspace_only' | 'full_computer'>('full_computer');
   const rootRef = useRef<HTMLDivElement>(null);
 
   const load = async (sid: string) => {
     try {
-      const [i, r] = await Promise.all([
+      const [i, r, a] = await Promise.all([
         invoke<WorkspaceInfo>('get_session_workspace', { session_id: sid }),
         invoke<string[]>('list_recent_workspaces'),
+        invoke<'workspace_only' | 'full_computer'>('get_workspace_access'),
       ]);
       setInfo(i);
       setRecents(r.filter(p => p !== i.path));
+      setAccess(a);
       setManual('');
     } catch {
       setInfo(null);
@@ -67,6 +70,18 @@ export default function WorkspaceChip({ sessionId }: { sessionId: string }) {
     try {
       await invoke('set_session_workspace', { session_id: sessionId, path });
       await load(sessionId);
+    } catch (e) {
+      alert(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setAccessMode = async (mode: 'workspace_only' | 'full_computer') => {
+    setBusy(true);
+    try {
+      await invoke('set_workspace_access', { access: mode });
+      setAccess(mode);
     } catch (e) {
       alert(String(e));
     } finally {
@@ -141,6 +156,33 @@ export default function WorkspaceChip({ sessionId }: { sessionId: string }) {
           <button className="btn-accent" onClick={browse} disabled={busy} style={{ borderRadius: 999 }}>
             Browse…
           </button>
+
+          <div>
+            <div className="mono" style={{ fontSize: '10px', color: 'var(--faint)', marginBottom: '4px' }}>
+              AGENT ACCESS
+            </div>
+            <div style={{ display: 'flex', gap: '6px' }}>
+              {(['workspace_only', 'full_computer'] as const).map(mode => {
+                const active = access === mode;
+                return (
+                  <button
+                    key={mode}
+                    className={active ? 'btn-accent' : 'btn-ghost'}
+                    onClick={() => setAccessMode(mode)}
+                    disabled={busy || active}
+                    style={{ borderRadius: 999, flex: 1, fontSize: '11.5px' }}
+                  >
+                    {mode === 'workspace_only' ? 'Workspace only' : 'Full computer'}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mono" style={{ fontSize: '10px', color: 'var(--faint)', marginTop: '4px', lineHeight: 1.45 }}>
+              {access === 'workspace_only'
+                ? 'File and shell tools stay inside this folder. Paths outside it are refused.'
+                : 'Agent can read and change anything your account can reach.'}
+            </div>
+          </div>
 
           <div style={{ display: 'flex', gap: '6px' }}>
             <input

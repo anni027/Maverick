@@ -557,3 +557,33 @@
     transform: none;
   }
 }
+
+/* -- Black & white frosted composer -- */
+.prompt-bar__field {
+  background: var(--composer-bg);
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  -webkit-backdrop-filter: blur(22px) saturate(1.2);
+  backdrop-filter: blur(22px) saturate(1.2);
+  box-shadow:
+    0 26px 50px -30px rgba(0, 0, 0, 0.35),
+    0 2px 6px -4px rgba(0, 0, 0, 0.10),
+    inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+.dark .prompt-bar__field {
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow:
+    0 26px 50px -30px rgba(0, 0, 0, 0.85),
+    0 2px 6px -4px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+.prompt-bar__send {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+}
+.prompt-bar__send[data-armed] {
+  background: var(--accent-gradient);
+  color: var(--accent-on);
+  box-shadow: 0 10px 22px -12px rgba(0, 0, 0, 0.50);
+}
+.prompt-bar__send[data-armed]:hover { filter: brightness(1.05); }

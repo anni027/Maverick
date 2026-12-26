@@ -25,8 +25,8 @@ interface ThemeState {
 }
 
 const ThemeContext = createContext<ThemeState>({
-  mode: 'dark',
-  resolved: 'dark',
+  mode: 'light',
+  resolved: 'light',
   setMode: () => {},
   toggle: () => {},
 });
@@ -57,7 +57,7 @@ function applyTheme(resolved: ResolvedTheme): void {
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [mode, setModeState] = useState<ThemeMode>(() => readMode() ?? 'dark');
+  const [mode, setModeState] = useState<ThemeMode>(() => readMode() ?? 'light');
 
   const setMode = useCallback((next: ThemeMode) => setModeState(next), []);
   const toggle = useCallback(

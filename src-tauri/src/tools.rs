@@ -323,6 +323,98 @@ fn jail_normalize(candidate: &std::path::Path) -> std::path::PathBuf {
     lexical_normalize(&out)
 }
 
+/// Args that carry a filesystem path in the vendored tool schemas.
+const PATH_ARG_KEYS: [&str; 8] = [
+    "path",
+    "file_path",
+    "filePath",
+    "target_file",
+    "directory",
+    "dir",
+    "cwd",
+    "working_dir",
+];
+
+/// Tool names whose `command` string can reach the filesystem.
+fn is_shell_tool(tool_name: &str) -> bool {
+    let lower = tool_name.to_ascii_lowercase();
+    lower.contains("terminal")
+        || lower.contains("shell")
+        || lower.contains("bash")
+        || lower.contains("cmd")
+}
+
+/// Enforce `WorkspaceAccess::WorkspaceOnly` on one tool call.
+///
+/// Rejects (a) any path-like argument that resolves outside `workspace` and
+/// (b) shell commands whose tokens point outside it (absolute paths and `..`
+/// escapes). Relative paths resolve against the workspace, which is also the
+/// cwd every bridge call runs with.
+///
+/// Best-effort by construction: it inspects the arguments rather than
+/// containing the process at the OS level (a kernel/OS sandbox is a separate
+/// item in the plan).
+pub fn enforce_workspace_scope(
+    tool_name: &str,
+    args: &serde_json::Value,
+    workspace: &std::path::Path,
+) -> Result<(), String> {
+    let root = jail_normalize(workspace);
+    for key in PATH_ARG_KEYS {
+        let Some(raw) = args.get(key).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        check_path_within(raw, &root, tool_name)?;
+    }
+    if is_shell_tool(tool_name) {
+        if let Some(command) = args.get("command").and_then(|v| v.as_str()) {
+            for token in command.split_whitespace() {
+                let cleaned = token.trim_matches(|c| {
+                    matches!(c, '"' | '\'' | ';' | ')' | '(' | ',' | '&' | '|')
+                });
+                if cleaned.is_empty() || !looks_like_path(cleaned) {
+                    continue;
+                }
+                check_path_within(cleaned, &root, tool_name)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn looks_like_path(token: &str) -> bool {
+    let t = token.trim();
+    t.starts_with('/')
+        || t.starts_with('~')
+        || t.starts_with("..")
+        || t.contains("../")
+        || t.contains("..\\")
+        || (t.len() >= 2 && t.as_bytes()[1] == b':' && t.as_bytes()[0].is_ascii_alphabetic())
+        || t.starts_with("./")
+        || t.starts_with(".\\")
+}
+
+fn check_path_within(
+    raw: &str,
+    root: &std::path::Path,
+    tool_name: &str,
+) -> Result<(), String> {
+    let candidate = std::path::Path::new(raw);
+    let resolved = if candidate.is_absolute() {
+        jail_normalize(candidate)
+    } else {
+        jail_normalize(&root.join(candidate))
+    };
+    if resolved.starts_with(root) {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{tool_name}` is restricted to the workspace folder ({}): `{raw}` is outside it",
+            root.display()
+        ))
+    }
+}
+
 pub fn execute_write_to_file(
     args: &serde_json::Value,
     workspace_dir: &std::path::Path,
@@ -610,5 +702,31 @@ mod tests {
         assert!(logged.contains("tool=run_terminal_cmd allow=false reason=deny-list"));
         assert!(logged.contains("tool=read_file allow=true reason=allow-list"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Workspace-only scope: paths inside the workspace pass, escapes are
+    /// refused (both direct path args and shell-command tokens).
+    #[test]
+    fn workspace_scope_allows_inside_and_refuses_outside() {
+        let root = std::env::temp_dir().join("maverick-sandbox-scope");
+        let _ = std::fs::create_dir_all(root.join("sub"));
+        let ws = root.canonicalize().unwrap_or(root.clone());
+
+        let inside = serde_json::json!({ "path": "sub/notes.txt" });
+        assert!(enforce_workspace_scope("read_file", &inside, &ws).is_ok());
+
+        let outside = serde_json::json!({ "path": "../outside.txt" });
+        assert!(enforce_workspace_scope("read_file", &outside, &ws).is_err());
+
+        let abs_outside = serde_json::json!({ "path": "/etc/passwd" });
+        assert!(enforce_workspace_scope("read_file", &abs_outside, &ws).is_err());
+
+        let shell_ok = serde_json::json!({ "command": "ls -la" });
+        assert!(enforce_workspace_scope("run_terminal_cmd", &shell_ok, &ws).is_ok());
+
+        let shell_escape = serde_json::json!({ "command": "cat ../../etc/hosts" });
+        assert!(enforce_workspace_scope("run_terminal_cmd", &shell_escape, &ws).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

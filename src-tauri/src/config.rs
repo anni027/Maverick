@@ -59,6 +59,32 @@ pub struct MaverickConfig {
     /// without the key deserialize to disconnected.
     #[serde(default)]
     pub email: EmailConfig,
+    /// Agent access scope: confined to the session workspace, or the whole
+    /// computer. Legacy configs without the key get the permissive default so
+    /// existing installs keep working unchanged.
+    #[serde(default)]
+    pub workspace_access: WorkspaceAccess,
+}
+
+/// How far the agent's file and shell tools may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceAccess {
+    /// File/shell tools may only touch paths inside the session workspace.
+    WorkspaceOnly,
+    /// Any path the user's account can reach (legacy behaviour).
+    #[default]
+    FullComputer,
+}
+
+impl WorkspaceAccess {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "workspace_only" | "workspace-only" | "workspace" => Some(Self::WorkspaceOnly),
+            "full_computer" | "full-computer" | "full" => Some(Self::FullComputer),
+            _ => None,
+        }
+    }
 }
 
 /// Context-management policy (Phase 3).
@@ -510,7 +536,7 @@ impl Default for UiConfig {
 }
 
 fn default_theme() -> String {
-    "dark".to_string()
+    "light".to_string()
 }
 
 impl MaverickConfig {
@@ -858,6 +884,20 @@ impl ConfigManager {
     /// Get UI config.
     pub async fn ui_config(&self) -> UiConfig {
         self.config.read().await.ui.clone()
+    }
+
+    /// Current agent access scope (workspace-confined or whole computer).
+    pub async fn workspace_access(&self) -> WorkspaceAccess {
+        self.config.read().await.workspace_access
+    }
+
+    /// Set and persist the agent access scope.
+    pub async fn set_workspace_access(&self, access: WorkspaceAccess) -> Result<()> {
+        {
+            let mut config = self.config.write().await;
+            config.workspace_access = access;
+        }
+        self.persist().await
     }
 
     /// Set UI config.

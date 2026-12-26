@@ -503,20 +503,42 @@ pub async fn email_send(
     .await
 }
 
+/// One inline image attachment sent with a chat message.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ImageAttachment {
+    /// `data:image/...;base64,...` URL.
+    pub data_url: String,
+}
+
+/// Accept only inline image data URLs: providers reject anything else, and an
+/// arbitrary remote URL could smuggle a network fetch into the prompt.
+fn is_valid_image_data_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("data:image/") && lower.contains(";base64,")
+}
+
 /// Send a user message to the agent. `effort` is an optional reasoning-effort
-/// tier picked in the composer (`null` = keep the provider default).
+/// tier picked in the composer (`null` = keep the provider default). `images`
+/// are inline image parts (multimodal attachments); text/link attachments are
+/// already serialized into `text` by the composer.
 #[command(rename_all = "snake_case")]
 pub async fn send_message(
     app: AppHandle,
     session_id: String,
     text: String,
     effort: Option<String>,
+    images: Option<Vec<ImageAttachment>>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let agent = {
         let loops = state.agent_loops.read().await;
         loops.get(&session_id).cloned()
     };
+    // Name the chat from its first prompt (no-op once a title exists).
+    let title = crate::session_store::derive_session_title(&text);
+    if let Err(e) = state.session_manager.set_title_if_absent(&session_id, &title) {
+        tracing::warn!(error = %e, "failed to record session title");
+    }
     if let Some(agent) = agent {
         // Catalog-gate the picked effort: a model that rejects
         // `reasoning_effort` (or lacks the tier) must not receive one even
@@ -550,8 +572,22 @@ pub async fn send_message(
             agent.set_reasoning_effort(None).await.ok();
         }
         let sink = TauriSink::new(app, session_id.clone());
+        let mut parts: Vec<xai_grok_sampling_types::ContentPart> = vec![
+            xai_grok_sampling_types::ContentPart::Text {
+                text: std::sync::Arc::from(text.as_str()),
+            },
+        ];
+        if let Some(images) = images {
+            for image in images {
+                if is_valid_image_data_url(&image.data_url) {
+                    parts.push(xai_grok_sampling_types::ContentPart::Image {
+                        url: std::sync::Arc::from(image.data_url.as_str()),
+                    });
+                }
+            }
+        }
         agent
-            .send_user_message_auto(&text, Arc::new(sink))
+            .send_user_message_auto_parts(parts, Arc::new(sink))
             .await
             .map_err(|e| e.to_string())?;
         // Post-run memory extraction: fire-and-forget, never blocks the
@@ -591,6 +627,14 @@ pub async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<String>, St
     Ok(state.session_manager.list_sessions())
 }
 
+/// Session titles (`id -> title`), recorded from each chat's first prompt.
+#[command(rename_all = "snake_case")]
+pub async fn list_session_titles(
+    state: State<'_, AppState>,
+) -> Result<HashMap<String, String>, String> {
+    Ok(state.session_manager.titles())
+}
+
 #[command(rename_all = "snake_case")]
 pub async fn delete_session(session_id: String, state: State<'_, AppState>) -> Result<(), String> {
     if let Some(agent) = state.agent_loops.write().await.remove(&session_id) {
@@ -600,6 +644,7 @@ pub async fn delete_session(session_id: String, state: State<'_, AppState>) -> R
         .session_manager
         .delete_session(&session_id)
         .map_err(|e| e.to_string())?;
+    state.session_manager.remove_title(&session_id);
     crate::workspaces::WorkspaceStore::new(&state.app_data_dir)
         .remove_session(&session_id)
         .map_err(|e| e.to_string())?;
@@ -646,6 +691,7 @@ pub async fn rename_session(
     if !rename_err.is_empty() {
         return Err(rename_err);
     }
+    state.session_manager.rename_title(&old_id, &new_id);
 
     if let Some(provider) = old_provider {
         // Rebuild over the renamed directory — history is re-read from disk,
@@ -2680,6 +2726,78 @@ fn url_path_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// Fetch a link's title + readable text for the composer's "Add link" action.
+#[command(rename_all = "snake_case")]
+pub async fn fetch_link_context(url: String) -> Result<crate::links::LinkContext, String> {
+    crate::links::fetch_link(&url).await
+}
+
+/// Current agent access scope: workspace-only or the whole computer.
+#[command(rename_all = "snake_case")]
+pub async fn get_workspace_access(
+    state: State<'_, AppState>,
+) -> Result<crate::config::WorkspaceAccess, String> {
+    Ok(state.config_manager.workspace_access().await)
+}
+
+/// Set the agent access scope (`workspace_only` or `full_computer`).
+#[command(rename_all = "snake_case")]
+pub async fn set_workspace_access(
+    access: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let parsed = crate::config::WorkspaceAccess::parse(&access).ok_or_else(|| {
+        format!("unknown access mode: {access} (expected workspace_only or full_computer)")
+    })?;
+    state
+        .config_manager
+        .set_workspace_access(parsed)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Stage a binary attachment (video, large file) inside the session workspace
+/// so the agent can inspect it with its own tools. Returns the saved path.
+#[command(rename_all = "snake_case")]
+pub async fn stage_attachment(
+    session_id: String,
+    name: String,
+    data_base64: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    use base64::Engine;
+    let dir = session_workspace_dir(&state, Some(&session_id))
+        .ok_or_else(|| "no workspace for this session".to_string())?
+        .join(".maverick")
+        .join("attachments");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create attachments dir: {e}"))?;
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = if safe.trim_matches('_').is_empty() {
+        "attachment".to_string()
+    } else {
+        safe
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("{stamp}-{safe}"));
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("invalid attachment data: {e}"))?;
+    std::fs::write(&path, bytes).map_err(|e| format!("write attachment: {e}"))?;
+    Ok(path.to_string_lossy().replace('\\', "/"))
 }
 
 #[cfg(test)]

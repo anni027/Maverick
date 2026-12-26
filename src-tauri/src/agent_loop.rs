@@ -267,6 +267,62 @@ fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
     index
 }
 
+/// Best-effort repair for model-emitted tool arguments that are JSON with
+/// cosmetic damage: markdown code fences, surrounding prose, or trailing
+/// commas before a closing brace/bracket. Applied only after a strict parse
+/// fails, and the repaired text must parse — a genuinely malformed call still
+/// becomes an error tool result.
+fn repair_tool_arguments(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim();
+    let start = trimmed.find(['{', '['])?;
+    let end = trimmed.rfind(['}', ']'])?;
+    if end <= start {
+        return None;
+    }
+    let candidate = &trimmed[start..=end];
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate) {
+        return Some(value);
+    }
+    let cleaned = strip_trailing_commas(candidate);
+    serde_json::from_str::<serde_json::Value>(&cleaned).ok()
+}
+
+/// Drop commas that sit right before `}` or `]` (outside string literals).
+fn strip_trailing_commas(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, &c) in chars.iter().enumerate() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            ',' => {
+                let next = chars[index + 1..].iter().find(|ch| !ch.is_whitespace());
+                if matches!(next, Some('}') | Some(']')) {
+                    continue;
+                }
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Prepend [`TOOL_ERROR_PREFIX`] to failed tool results. Idempotent so a
 /// nested error can never double the marker.
 fn format_tool_result(text: String, is_error: bool) -> String {
@@ -314,6 +370,11 @@ pub struct AgentLoop {
     pending_questions: Mutex<HashMap<String, PendingEntry>>,
     /// Monotonic question counter for `q-<n>` ids.
     question_seq: AtomicU64,
+    /// Prompt tokens the provider reported for the most recent turn: the
+    /// authoritative occupancy signal for compaction (it includes the system
+    /// prompt and tool schemas, which the byte estimate does not). Zero until
+    /// the first turn reports usage.
+    last_prompt_tokens: AtomicU64,
     /// Questions asked in the current run (dynamic per-run cap).
     questions_asked: std::sync::Mutex<u32>,
     /// `ask_user` interactivity. False for headless runs and subagent
@@ -355,6 +416,7 @@ impl AgentLoop {
             memory_enabled: std::sync::Mutex::new(true),
             pending_questions: Mutex::new(HashMap::new()),
             question_seq: AtomicU64::new(0),
+            last_prompt_tokens: AtomicU64::new(0),
             questions_asked: std::sync::Mutex::new(0),
             interactive: true,
             acted: std::sync::Mutex::new(false),
@@ -1081,7 +1143,8 @@ impl AgentLoop {
     ) -> Result<RunOutcome> {
         let budget = self.budget().await;
         let token = self.current_token();
-        self.run_segment(text, sink, 1, None, &budget, &token).await
+        self.run_segment(ConversationItem::user(text), sink, 1, None, &budget, &token)
+            .await
     }
 
     /// One budgeted segment: at most `turn_cap.unwrap_or(max_turns)` tool
@@ -1089,15 +1152,19 @@ impl AgentLoop {
     /// inside the current task (1-based) for usage/cancel events.
     async fn run_segment(
         &self,
-        prompt: &str,
+        prompt: ConversationItem,
         sink: Arc<dyn AgentEventSink>,
         segment: u32,
         turn_cap: Option<u32>,
         budget: &BudgetConfig,
         token: &CancellationToken,
     ) -> Result<RunOutcome> {
-        self.chat.push_user_message(ConversationItem::user(prompt));
+        self.chat.push_user_message(prompt);
         self.usage.lock().await.begin_segment(segment);
+        // Freeze the memory block once per segment: it sits inside the request
+        // prefix, so recomputing it every turn could change bytes between
+        // turns and bust the provider's prefix cache.
+        let memory_reminder = self.memory_reminder_text().await;
 
         // Turn budget: config-driven, with the subagent child cap overriding
         // the per-segment budget when present (already clamped to ≤ 10).
@@ -1150,7 +1217,7 @@ impl AgentLoop {
                 .chat
                 .build_request(
                     specs,
-                    self.memory_reminder_text().await,
+                    memory_reminder.clone(),
                     false,
                     None,
                     "conv-1".to_string(),
@@ -1169,11 +1236,16 @@ impl AgentLoop {
 
             let provider = self.provider.read().await.clone();
             // Live token streaming: the provider forwards sampler deltas into
-            // `delta_rx` while `complete_streaming` awaits the final response.
+            // `delta_rx` (visible answer) and `reasoning_rx` (model reasoning
+            // channel) while the final response is collected.
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
-            let mut provider_fut = std::pin::pin!(provider.complete_streaming(request, delta_tx));
+            let (reasoning_tx, mut reasoning_rx) = mpsc::unbounded_channel::<String>();
+            let mut provider_fut = std::pin::pin!(
+                provider.complete_streaming_with_reasoning(request, delta_tx, reasoning_tx)
+            );
             let mut streamed_text = false;
             let mut deltas_open = true;
+            let mut reasoning_open = true;
             let response = loop {
                 tokio::select! {
                     biased;
@@ -1194,6 +1266,16 @@ impl AgentLoop {
                             sink.on_event(AgentEvent::AssistantText { text }).await;
                         }
                         None => deltas_open = false,
+                    },
+                    // Native reasoning stream: lands in the same visible
+                    // thought timeline the loop already emits, so the UI's
+                    // "Thought for Ns" block shows real reasoning instead of
+                    // only loop bookkeeping lines.
+                    d = reasoning_rx.recv(), if reasoning_open => match d {
+                        Some(text) => {
+                            sink.on_event(AgentEvent::ThinkingStep { turn, text }).await;
+                        }
+                        None => reasoning_open = false,
                     },
                     () = token.cancelled() => {
                         sink.on_event(AgentEvent::Cancelled { segment }).await;
@@ -1330,16 +1412,19 @@ impl AgentLoop {
                 })
                 .await;
 
-                // Arg safety: malformed JSON becomes an error tool result for
-                // this call instead of silently executing with `Null` args.
-                let (result_text, is_error) =
-                    match serde_json::from_str::<serde_json::Value>(&call.arguments) {
-                        Err(e) => (format!("invalid tool arguments for `{name}`: {e}"), true),
-                        Ok(args) => {
-                            self.dispatch_tool_call(&name, &args, &id, token, &sink)
-                                .await
-                        }
-                    };
+                // Arg safety: strict parse first, then a cosmetic repair pass
+                // (fences/prose/trailing commas); a genuinely malformed call
+                // still becomes an error tool result instead of running on
+                // `Null` args.
+                let parsed_args = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                    .or_else(|err| repair_tool_arguments(&call.arguments).ok_or(err));
+                let (result_text, is_error) = match parsed_args {
+                    Err(e) => (format!("invalid tool arguments for `{name}`: {e}"), true),
+                    Ok(args) => {
+                        self.dispatch_tool_call(&name, &args, &id, token, &sink)
+                            .await
+                    }
+                };
 
                 // Truncate before history, then mark errors — the stored (and
                 // re-sent) tool result is the shaped one, not just the render.
@@ -1418,6 +1503,17 @@ impl AgentLoop {
                     )
                 }
                 Err(e) => return (format!("permission check failed for `{name}`: {e}"), true),
+            }
+        }
+        // Workspace sandbox: when the user limited the agent to its workspace,
+        // reject any path/shell argument that resolves outside the folder
+        // before the tool runs (fail closed).
+        if let Some(manager) = &self.config_manager {
+            if manager.workspace_access().await == crate::config::WorkspaceAccess::WorkspaceOnly {
+                let ws = self.workspace_dir().await;
+                if let Err(reason) = crate::tools::enforce_workspace_scope(name, args, &ws) {
+                    return (format!("`{name}` blocked: {reason}"), true);
+                }
             }
         }
         if name == SUBAGENT_TOOL_NAME {
@@ -1527,6 +1623,7 @@ impl AgentLoop {
             memory_enabled: std::sync::Mutex::new(true),
             pending_questions: Mutex::new(HashMap::new()),
             question_seq: AtomicU64::new(0),
+            last_prompt_tokens: AtomicU64::new(0),
             questions_asked: std::sync::Mutex::new(0),
             // Children fail `ask_user` closed: no UI is listening for them
             // and a blocked child would hang the parent turn.
@@ -1553,7 +1650,7 @@ impl AgentLoop {
         });
         let child_budget = child.budget().await;
         let outcome = Box::pin(child.run_segment(
-            &task.goal,
+            ConversationItem::user(task.goal.as_str()),
             mirror,
             1,
             Some(task.budget_turns),
@@ -1590,6 +1687,10 @@ impl AgentLoop {
         sink: &Arc<dyn AgentEventSink>,
         budget: &BudgetConfig,
     ) {
+        if let Some(usage) = response.usage.as_ref().filter(|u| u.prompt_tokens > 0) {
+            self.last_prompt_tokens
+                .store(u64::from(usage.prompt_tokens), Ordering::Relaxed);
+        }
         let mut ledger = self.usage.lock().await;
         ledger.record(response.usage.as_ref(), response.cost_usd_ticks);
         let snap = ledger.snapshot();
@@ -1605,6 +1706,8 @@ impl AgentLoop {
                 prompt_tokens: snap.prompt_tokens,
                 completion_tokens: snap.completion_tokens,
                 total_tokens: snap.total_tokens,
+                cached_prompt_tokens: snap.cached_prompt_tokens,
+                cache_hit_percent: snap.cache_hit_percent(),
                 cost_usd: snap.cost_usd,
             })
             .await;
@@ -1672,11 +1775,29 @@ impl AgentLoop {
             None => CompactPolicy::default(),
         };
         let policy = base.with_window(self.effective_context_window().await);
+        // Occupancy: prefer the provider-reported prompt-token count (it
+        // includes the system prompt + tool schemas), fall back to the
+        // byte-based estimate while no turn has reported usage yet.
         let estimated = self.chat.get_estimated_total_tokens().await;
-        if policy.decide(estimated) != crate::compaction::CompactDecision::Checkpoint {
+        let observed = self.last_prompt_tokens.load(Ordering::Relaxed);
+        if policy.decide(estimated.max(observed)) != crate::compaction::CompactDecision::Checkpoint
+        {
             return;
         }
         let history = self.chat.get_conversation().await;
+        // Cache-friendly pass first: archive old big tool results in place
+        // (stable stubs, message list preserved) instead of rewriting the
+        // whole prefix into a summary, which invalidated the provider cache.
+        if let Some((next, archives)) = crate::compaction::stub_older_tool_results(
+            &history,
+            crate::compaction::ARCHIVE_KEEP_NEWEST,
+            crate::compaction::ARCHIVE_MIN_BYTES,
+        ) {
+            self.persist_archived_tool_results(&archives).await;
+            self.chat.replace_conversation_for_compaction(next);
+            return;
+        }
+        // No large tool results to archive: fold the prefix (fallback).
         let open = self.open_todo_labels().await;
         let wrap_up = last_wrap_up.as_deref();
         let summary = crate::compaction::build_checkpoint_summary(&open, wrap_up);
@@ -1686,6 +1807,26 @@ impl AgentLoop {
             policy.tail_keep_items,
         ) {
             self.chat.replace_conversation_for_compaction(next);
+        }
+    }
+
+    /// Write archived tool results to `<workspace>/.maverick/context-archive`.
+    /// Best-effort: a failed write leaves a stub pointing at a missing file
+    /// but never breaks the run. An existing file is never overwritten, so a
+    /// previously-emitted stub always resolves to the same bytes.
+    async fn persist_archived_tool_results(&self, archives: &[crate::compaction::ArchivedResult]) {
+        let dir = self
+            .workspace_dir()
+            .await
+            .join(crate::compaction::ARCHIVE_DIR);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        for archive in archives {
+            let path = dir.join(format!("{}.txt", archive.id));
+            if !path.exists() {
+                let _ = std::fs::write(&path, archive.text.as_bytes());
+            }
         }
     }
 
@@ -1716,6 +1857,24 @@ impl AgentLoop {
         text: &str,
         sink: Arc<dyn AgentEventSink>,
     ) -> Result<()> {
+        self.send_user_message_auto_parts(
+            vec![xai_grok_sampling_types::ContentPart::Text {
+                text: Arc::<str>::from(text),
+            }],
+            sink,
+        )
+        .await
+    }
+
+    /// Multimodal entry point: `parts` is the first user message (text plus
+    /// any inline image parts). Later segments continue with the plain-text
+    /// continue prompt, so attachments never repeat in the transcript.
+    pub async fn send_user_message_auto_parts(
+        &self,
+        parts: Vec<xai_grok_sampling_types::ContentPart>,
+        sink: Arc<dyn AgentEventSink>,
+    ) -> Result<()> {
+        let first_item = ConversationItem::user_with_parts(parts);
         // Bounded wait, never an unbounded one. A previous run that is still
         // unwinding (the common case right after Stop, where the UI already
         // showed `isLoading = false`) must not hang this call forever: an
@@ -1789,7 +1948,11 @@ impl AgentLoop {
                 .await;
                 break;
             }
-            let prompt = if segment == 1 { text } else { CONTINUE_PROMPT };
+            let prompt = if segment == 1 {
+                first_item.clone()
+            } else {
+                ConversationItem::user(CONTINUE_PROMPT)
+            };
             let outcome = self
                 .run_segment(prompt, sink.clone(), segment, None, &budget, &token)
                 .await?;
@@ -2152,6 +2315,7 @@ mod tests {
             memory_enabled: std::sync::Mutex::new(true),
             pending_questions: Mutex::new(HashMap::new()),
             question_seq: AtomicU64::new(0),
+            last_prompt_tokens: AtomicU64::new(0),
             questions_asked: std::sync::Mutex::new(0),
             interactive: true,
             acted: std::sync::Mutex::new(false),
@@ -2355,6 +2519,18 @@ mod tests {
     }
 
     // ── Unit tests: output shaping helpers ──────────────────────────────────
+
+    #[test]
+    fn tool_arguments_repair_handles_fences_and_trailing_commas() {
+        let fenced = "```json\n{\"path\":\"a.txt\",}\n```";
+        let value = repair_tool_arguments(fenced).expect("fenced args repair");
+        assert_eq!(value["path"], "a.txt");
+        // Surrounding prose is sliced away too.
+        let prose = "sure, here it is: {\"a\": 1} hope that helps";
+        assert_eq!(repair_tool_arguments(prose).expect("prose")["a"], 1);
+        // Genuinely malformed stays unrepaired: the caller must still error.
+        assert!(repair_tool_arguments("{not json").is_none());
+    }
 
     #[test]
     fn truncation_preserves_head_and_tail_at_boundary() {
