@@ -3,13 +3,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import Chat from './components/Chat';
 import SessionSidebar from './components/SessionSidebar';
-import WorkspacePanel from './components/WorkspacePanel';
+import RightDock from './components/RightDock';
 import ModelPresetBadge from './components/ModelPresetBadge';
 import Settings from './components/Settings';
 import ApertureLogo from './components/ApertureLogo';
 import { PanelIcon, SettingsIcon, PlusIcon } from './components/icons';
 import { type RunStatusData } from './components/RunStatusBar';
-import { ProviderInfo, UiConfig, DEFAULT_UI_CONFIG, ModelPreset } from './types';
+import { Artifact, ProviderInfo, UiConfig, DEFAULT_UI_CONFIG, ModelPreset } from './types';
 import { useTheme, type ThemeMode } from './hooks/useTheme';
 import { generateGenUiPrompt } from './openui/library';
 
@@ -26,6 +26,14 @@ export default function App() {
   const [showSidebar, setShowSidebar] = useState(true);
   // Right-hand workspace panel (files/artifacts). Default open on wide windows.
   const [showWorkspace, setShowWorkspace] = useState(() => window.innerWidth >= 1180);
+  // Shared artifact preview state, rendered docked right above Workspace.
+  const [artifacts, setArtifacts] = useState<Artifact[]>([]);
+  const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
+  const [artifactOpen, setArtifactOpen] = useState(false);
+  // Automatically reveal the right dock whenever a file/app/game preview opens.
+  useEffect(() => {
+    if (artifactOpen) setShowWorkspace(true);
+  }, [artifactOpen]);
   // Sidebar width: drag the right edge to resize (180–480px), persisted.
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     try {
@@ -242,13 +250,30 @@ export default function App() {
     }
   };
 
+  const refreshSessionsAndTitles = async () => {
+    try {
+      const [l, t] = await Promise.all([
+        invoke<string[]>('list_sessions'),
+        invoke<Record<string, string>>('list_session_titles').catch(() => null),
+      ]);
+      setSessions(l);
+      if (t) setTitles(t);
+    } catch {
+      /* cosmetic refresh */
+    }
+  };
+
   const handleSelectSession = async (id:string) => {
+    if (id === sessionId) {
+      window.dispatchEvent(new CustomEvent('maverick:reload-session', { detail: { sessionId: id } }));
+    }
     setSessionId(id);
     try{ await invoke('init_session',{session_id:id, provider_id: selectedProvider}); await syncGenUiPrompt(id); }catch(e){ console.error(e)}
   };
   const handleNewSession = async () => {
     const nid=`session-${Date.now()}`;
-    try{ await invoke('init_session',{session_id:nid, provider_id: selectedProvider}); await syncGenUiPrompt(nid); const l=await invoke<string[]>('list_sessions'); setSessions(l); setSessionId(nid);}catch(e){console.error(e)}
+    // Keep the new blank chat out of the history sidebar until a prompt is sent.
+    try{ await invoke('init_session',{session_id:nid, provider_id: selectedProvider}); await syncGenUiPrompt(nid); setSessionId(nid);}catch(e){console.error(e)}
   };
   const handleDeleteSession = async (id: string) => {
     try {
@@ -509,11 +534,40 @@ export default function App() {
               onEffortChange={setCurrentEffort}
               presetEffort={presetEffort}
               onRunStatus={handleRunStatus}
-              onMessageSent={() => window.setTimeout(() => void refreshTitles(), 300)}
+              onMessageSent={() => window.setTimeout(() => void refreshSessionsAndTitles(), 300)}
+              artifacts={artifacts}
+              setArtifacts={setArtifacts}
+              activeArtifactId={activeArtifactId}
+              setActiveArtifactId={setActiveArtifactId}
+              artifactOpen={artifactOpen}
+              setArtifactOpen={setArtifactOpen}
             />
           </div>
           {showWorkspace && (
-            <WorkspacePanel sessionId={sessionId} onClose={() => setShowWorkspace(false)} />
+            <RightDock
+              sessionId={sessionId}
+              artifacts={artifacts}
+              activeArtifactId={activeArtifactId}
+              artifactOpen={artifactOpen}
+              onSelectArtifact={setActiveArtifactId}
+              onCloseTab={id => {
+                setArtifacts(prev => {
+                  const next = prev.filter(a => a.id !== id);
+                  if (activeArtifactId === id) {
+                    setActiveArtifactId(next[next.length - 1]?.id ?? null);
+                    if (next.length === 0) setArtifactOpen(false);
+                  }
+                  return next;
+                });
+              }}
+              onOpenPreview={() => setArtifactOpen(true)}
+              onCollapsePreview={() => setArtifactOpen(false)}
+              onClosePreview={() => {
+                setArtifactOpen(false);
+                setActiveArtifactId(null);
+              }}
+              onCloseDock={() => setShowWorkspace(false)}
+            />
           )}
         </div>
       </div>

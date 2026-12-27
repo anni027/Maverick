@@ -42,7 +42,15 @@ use crate::compaction::CompactPolicy;
 use crate::config::{BudgetConfig, MemoryConfig, MemoryScope};
 use crate::memory::{MemoryFileScope, MemoryStore};
 use crate::providers::Provider;
-use crate::subagents::{SUBAGENT_MAX_DEPTH, SUBAGENT_TOOL_NAME};
+use crate::subagents::{
+    AgentMode, AgentProfile, MAX_CONCURRENT_SUBAGENTS, PLAN_TASKS_TOOL_NAME, SUBAGENT_MAX_DEPTH,
+    SUBAGENT_TIMEOUT_SECS, SUBAGENT_TOOL_NAME, SUBAGENTS_BATCH_TOOL_NAME, SubagentArgs,
+    SubagentTask, ToolFilter, edit_scopes_conflict, enforce_subagent_scope_paths,
+    load_agent_profiles, parse_plan_tasks_args, parse_subagent_batch_args,
+    plan_tasks_tool_spec_with_profiles,
+    render_subagent_batch_summary, render_subagent_summary, resolve_profile,
+    subagent_tool_spec_with_profiles, subagents_batch_tool_spec_with_profiles,
+};
 
 // ─── Turn budget (warn → wrap-up → hard ceiling) ─────────────────────────────
 //
@@ -203,30 +211,80 @@ struct PendingEntry {
     tx: tokio::sync::oneshot::Sender<Vec<String>>,
 }
 
-/// Mirrors a child (subagent) run's progress events to the parent sink so the
-/// UI shows activity instead of going silent for the whole delegation.
-///
-/// Only transcript-level activity is forwarded: turn/segment/usage/terminal
-/// events would rewrite the parent's status bar with the *child's* numbers,
-/// and `AssistantText` would leak raw child output into the parent stream. The
-/// child's own [`SummarySink`] still sees every event, so `last_text()` keeps
-/// working.
-struct MirroredSink {
+/// Tracks active in-flight `edit` subagent scopes (`(slot_id, scope_paths)`)
+/// so overlapping/unscoped edits serialize while disjoint ones run concurrently.
+type ActiveEditScopes = Arc<Mutex<Vec<(u64, Vec<String>)>>>;
+
+/// Captures child (subagent) events and forwards tagged `SubagentProgress`
+/// updates to the parent sink so parallel runs never interleave into one
+/// unlabeled stream. Raw `AssistantText` and turn/usage events stay strictly
+/// inside the child's [`SummarySink`].
+struct SubagentEventSink {
+    id: String,
     summary: Arc<SummarySink>,
     parent: Arc<dyn AgentEventSink>,
+    current_turn: AtomicU64,
+}
+
+impl SubagentEventSink {
+    fn new(id: String, summary: Arc<SummarySink>, parent: Arc<dyn AgentEventSink>) -> Self {
+        Self {
+            id,
+            summary,
+            parent,
+            current_turn: AtomicU64::new(0),
+        }
+    }
+
+    fn turns_used(&self) -> u32 {
+        self.current_turn.load(Ordering::Relaxed) as u32
+    }
 }
 
 #[async_trait::async_trait]
-impl AgentEventSink for MirroredSink {
+impl AgentEventSink for SubagentEventSink {
     async fn on_event(&self, event: AgentEvent) {
-        let forward = matches!(
-            event,
-            AgentEvent::ThinkingStep { .. }
-                | AgentEvent::ToolCallStarted { .. }
-                | AgentEvent::ToolCallCompleted { .. }
-        );
-        if forward {
-            self.parent.on_event(event.clone()).await;
+        match &event {
+            AgentEvent::TurnStarted { turn } => {
+                self.current_turn.store(u64::from(*turn), Ordering::Relaxed);
+            }
+            AgentEvent::ThinkingStep { turn, text } => {
+                let detail = truncate_output_with(text, 400);
+                self.parent
+                    .on_event(AgentEvent::SubagentProgress {
+                        id: self.id.clone(),
+                        turn: *turn,
+                        kind: "thinking".to_string(),
+                        label: "thinking".to_string(),
+                        detail,
+                    })
+                    .await;
+            }
+            AgentEvent::ToolCallStarted { name, args } => {
+                let detail = truncate_output_with(args, 400);
+                self.parent
+                    .on_event(AgentEvent::SubagentProgress {
+                        id: self.id.clone(),
+                        turn: self.turns_used(),
+                        kind: "tool_start".to_string(),
+                        label: name.clone(),
+                        detail,
+                    })
+                    .await;
+            }
+            AgentEvent::ToolCallCompleted { name, output } => {
+                let detail = truncate_output_with(output, 400);
+                self.parent
+                    .on_event(AgentEvent::SubagentProgress {
+                        id: self.id.clone(),
+                        turn: self.turns_used(),
+                        kind: "tool_done".to_string(),
+                        label: name.clone(),
+                        detail,
+                    })
+                    .await;
+            }
+            _ => {}
         }
         self.summary.on_event(event).await;
     }
@@ -394,6 +452,14 @@ pub struct AgentLoop {
     /// Session permission policy, consulted before every dispatched tool
     /// call. `None` leaves calls ungated (tests, headless builders).
     permission_guard: Option<crate::tools::PermissionGuard>,
+    /// Defense-in-depth tool filter for subagent children (`None` on parent).
+    tool_filter: Option<ToolFilter>,
+    /// Optional relative path scope guard for parallel `edit` subagents.
+    scope_paths: Vec<String>,
+    /// Monotonic counter for unique `sa-<n>` subagent run ids.
+    subagent_seq: AtomicU64,
+    /// Shared write lock serializing conflicting/unscoped `edit` subagents.
+    workspace_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes concurrent `send_message_auto` calls per session. A second
     /// send while one is in flight gets a busy error instead of interleaving
     /// chat history, usage ledger, and sink events.
@@ -423,6 +489,10 @@ impl AgentLoop {
             session_workspace: RwLock::new(None),
             workspace_store: None,
             permission_guard: None,
+            tool_filter: None,
+            scope_paths: Vec::new(),
+            subagent_seq: AtomicU64::new(0),
+            workspace_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             run_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -446,6 +516,28 @@ impl AgentLoop {
     pub fn with_subagent_depth(mut self, depth: u32) -> Self {
         self.subagent_depth = depth;
         self
+    }
+
+    /// Attach a defense-in-depth tool filter (used by subagent profiles).
+    pub fn with_tool_filter(mut self, filter: ToolFilter) -> Self {
+        self.tool_filter = Some(filter);
+        self
+    }
+
+    /// Restrict write/exec tool path arguments to these relative prefixes.
+    pub fn with_scope_paths(mut self, paths: Vec<String>) -> Self {
+        self.scope_paths = crate::subagents::normalize_scope_paths(&paths);
+        self
+    }
+
+    /// Discover active subagent profiles for this session (local > repo > user > builtin).
+    pub async fn available_profiles(&self) -> Vec<AgentProfile> {
+        let app_data = self
+            .config_manager
+            .as_ref()
+            .map(|cm| cm.app_data_dir());
+        let ws = self.session_workspace.read().await.clone();
+        load_agent_profiles(app_data, ws.as_deref())
     }
 
     /// Attach the cross-chat memory store. Without it the memory tools are
@@ -1100,7 +1192,9 @@ impl AgentLoop {
             .map(ToolSpec::from)
             .collect();
         if self.subagent_depth < SUBAGENT_MAX_DEPTH {
-            specs.push(crate::subagents::subagent_tool_spec());
+            let profiles = self.available_profiles().await;
+            specs.push(subagent_tool_spec_with_profiles(&profiles));
+            specs.push(subagents_batch_tool_spec_with_profiles(&profiles));
         }
         // Memory tools live on parent loops only, like `subagent`: a child
         // saving directly would double-record once its summary lands, and a
@@ -1127,6 +1221,11 @@ impl AgentLoop {
             specs.push(crate::email::send_email_tool_spec());
             specs.push(crate::email::list_emails_tool_spec());
             specs.push(crate::email::read_email_tool_spec());
+        }
+        // Defense-in-depth profile filtering: child loops never even see
+        // disallowed tools (saves prompt tokens and prevents confusion).
+        if let Some(filter) = &self.tool_filter {
+            specs.retain(|spec| filter.is_allowed(&spec.name));
         }
         specs
     }
@@ -1370,7 +1469,103 @@ impl AgentLoop {
                 break;
             }
 
+            // When a parent assistant turn emits ≥ 2 `subagent` calls at once,
+            // execute them concurrently through the shared conflict-safe
+            // scheduler instead of paying N sequential round-trips.
+            let mut parallel_subagent_results: HashMap<usize, (String, bool)> = HashMap::new();
+            let subagent_call_indices: Vec<usize> = if self.subagent_depth < SUBAGENT_MAX_DEPTH
+                && !token.is_cancelled()
+            {
+                calls
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, c)| (c.name == SUBAGENT_TOOL_NAME).then_some(idx))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if subagent_call_indices.len() >= 2 {
+                let mut valid_indices: Vec<usize> = Vec::new();
+                let mut parsed_batch: Vec<SubagentArgs> = Vec::new();
+                for &idx in &subagent_call_indices {
+                    let call = &calls[idx];
+                    sink.on_event(AgentEvent::ThinkingStep {
+                        turn,
+                        text: format!("executing tool `{}` (parallel)", call.name),
+                    })
+                    .await;
+                    sink.on_event(AgentEvent::ToolCallStarted {
+                        name: call.name.clone(),
+                        args: call.arguments.to_string(),
+                    })
+                    .await;
+                    let parsed_args = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                        .or_else(|err| repair_tool_arguments(&call.arguments).ok_or(err));
+                    match parsed_args {
+                        Err(e) => {
+                            parallel_subagent_results.insert(
+                                idx,
+                                (format!("invalid tool arguments for `{}`: {e}", call.name), true),
+                            );
+                        }
+                        Ok(val) => match crate::subagents::parse_subagent_args(&val) {
+                            Err(e) => {
+                                parallel_subagent_results
+                                    .insert(idx, (format!("Error: invalid subagent arguments: {e}"), true));
+                            }
+                            Ok(sa) => {
+                                valid_indices.push(idx);
+                                parsed_batch.push(sa);
+                            }
+                        },
+                    }
+                }
+                if !parsed_batch.is_empty() {
+                    let entries = self.run_subagent_tasks(parsed_batch, token, &sink).await;
+                    for (idx, (_label, res)) in valid_indices.into_iter().zip(entries.into_iter()) {
+                        match res {
+                            Ok(summary) => {
+                                parallel_subagent_results.insert(idx, (summary, false));
+                            }
+                            Err(err) => {
+                                parallel_subagent_results
+                                    .insert(idx, (format!("Error: subagent failed: {err}"), true));
+                            }
+                        }
+                    }
+                }
+            }
+
             for (idx, call) in calls.iter().enumerate() {
+                // If this `subagent` call already ran in the parallel batch
+                // above, emit its completion in original call order.
+                if let Some((result_text, is_error)) = parallel_subagent_results.remove(&idx) {
+                    let name = call.name.clone();
+                    let id = call.id.to_string();
+                    let tool_budget = match &self.config_manager {
+                        Some(manager) => manager
+                            .read()
+                            .await
+                            .context
+                            .tool_output_budgets
+                            .get(&*name)
+                            .copied()
+                            .filter(|&b| b > 0 && b < MAX_TOOL_OUTPUT_BYTES)
+                            .unwrap_or(MAX_TOOL_OUTPUT_BYTES),
+                        None => MAX_TOOL_OUTPUT_BYTES,
+                    };
+                    let result_text =
+                        format_tool_result(truncate_output_with(&result_text, tool_budget), is_error);
+                    sink.on_event(AgentEvent::ToolCallCompleted {
+                        name: name.clone(),
+                        output: result_text.clone(),
+                    })
+                    .await;
+                    self.chat
+                        .push_tool_result(ConversationItem::tool_result(id, result_text));
+                    continue;
+                }
+
                 // The assistant message carrying *every* tool call in this batch was
                 // already persisted, so refuse the remainder instead of bailing with
                 // dangling calls (the same shape the wrap-up hardening avoids).
@@ -1516,8 +1711,29 @@ impl AgentLoop {
                 }
             }
         }
+        // Subagent profile tool filter (fail closed on hallucinated calls).
+        if let Some(filter) = &self.tool_filter
+            && !filter.is_allowed(name)
+        {
+            return (
+                format!(
+                    "`{name}` is not permitted for this subagent profile (blocked by tool filter)."
+                ),
+                true,
+            );
+        }
+        // Subagent declared write scope guard (for parallel edit safety).
+        if !self.scope_paths.is_empty() {
+            let ws = self.workspace_dir().await;
+            if let Err(reason) = enforce_subagent_scope_paths(name, args, &ws, &self.scope_paths) {
+                return (format!("`{name}` blocked: {reason}"), true);
+            }
+        }
         if name == SUBAGENT_TOOL_NAME {
             return self.dispatch_subagent(args, token, sink).await;
+        }
+        if name == SUBAGENTS_BATCH_TOOL_NAME {
+            return self.dispatch_subagent_batch(args, token, sink).await;
         }
         if name == crate::memory::MEMORY_SAVE_TOOL_NAME {
             return self.dispatch_memory_save(args).await;
@@ -1566,8 +1782,8 @@ impl AgentLoop {
         }
     }
 
-    /// Run a `subagent` delegation: parse args, spawn a bounded child loop,
-    /// and return its compact summary as the tool result.
+    /// Run a single `subagent` delegation: resolve profile, spawn a bounded
+    /// child loop, and return its compact summary as the tool result.
     async fn dispatch_subagent(
         &self,
         args: &serde_json::Value,
@@ -1584,8 +1800,28 @@ impl AgentLoop {
             Ok(parsed) => parsed,
             Err(e) => return (format!("Error: invalid subagent arguments: {e}"), true),
         };
+        let profiles = self.available_profiles().await;
+        let profile = match resolve_profile(&profiles, parsed.agent.as_deref()) {
+            Ok(p) => p.clone(),
+            Err(e) => return (format!("Error: {e}"), true),
+        };
+        let budget_turns = parsed.budget_turns.unwrap_or(profile.max_turns);
+        let budget = self.budget().await;
+        if self.spend_capped(&budget).await {
+            return (
+                "Error: spend cap reached before subagent launch; wrap up instead.".to_string(),
+                true,
+            );
+        }
         match self
-            .spawn_subagent(&parsed.goal, parsed.budget_turns, token, sink)
+            .spawn_subagent_with_profile(
+                &parsed.goal,
+                &profile,
+                budget_turns,
+                parsed.scope_paths,
+                token,
+                sink,
+            )
             .await
         {
             Ok(summary) => (summary, false),
@@ -1593,9 +1829,193 @@ impl AgentLoop {
         }
     }
 
-    /// Spawn a child loop with a fresh in-memory context and a clamped turn
-    /// budget, run one segment, and fold its findings into a compact summary.
-    /// The parent sees only the returned blob — never raw child output.
+    /// Run a dynamic parallel fan-out batch (`subagents` tool).
+    ///
+    /// Scheduling rules:
+    /// - Total concurrent children capped at [`MAX_CONCURRENT_SUBAGENTS`].
+    /// - `read_only` tasks run in parallel immediately.
+    /// - `edit` tasks with non-overlapping `scope_paths` run in parallel.
+    /// - Overlapping or unscoped `edit` tasks wait until conflicting edits
+    ///   finish (deadlock-free, no semaphore held while waiting).
+    /// - Partial failures never discard sibling results.
+    async fn dispatch_subagent_batch(
+        &self,
+        args: &serde_json::Value,
+        token: &CancellationToken,
+        sink: &Arc<dyn AgentEventSink>,
+    ) -> (String, bool) {
+        if self.subagent_depth >= SUBAGENT_MAX_DEPTH {
+            return (
+                "Error: nested subagents are not allowed; solve this directly instead.".to_string(),
+                true,
+            );
+        }
+        let parsed_tasks = match parse_subagent_batch_args(args) {
+            Ok(tasks) => tasks,
+            Err(e) => return (format!("Error: invalid subagents batch arguments: {e}"), true),
+        };
+        let budget = self.budget().await;
+        if self.spend_capped(&budget).await {
+            return (
+                "Error: spend cap reached before subagent batch launch; wrap up instead."
+                    .to_string(),
+                true,
+            );
+        }
+        let entries = self.run_subagent_tasks(parsed_tasks, token, sink).await;
+        let all_failed = entries.iter().all(|(_, r)| r.is_err());
+        (render_subagent_batch_summary(&entries), all_failed)
+    }
+
+    /// Execute a list of [`SubagentArgs`] through the conflict-safe parallel
+    /// scheduler, returning `(agent_label, Result<summary, error>)` in exact
+    /// input order. Shared by `subagents` batch tool and multi-`subagent` turns.
+    async fn run_subagent_tasks(
+        &self,
+        parsed_tasks: Vec<SubagentArgs>,
+        token: &CancellationToken,
+        sink: &Arc<dyn AgentEventSink>,
+    ) -> Vec<(String, Result<String, String>)> {
+        let profiles = self.available_profiles().await;
+        let budget = self.budget().await;
+
+        // Resolve all profiles up front so typos fail cleanly per task while
+        // valid siblings still proceed.
+        let resolved: Vec<(SubagentArgs, Result<AgentProfile, String>)> = parsed_tasks
+            .into_iter()
+            .map(|item| {
+                let res = resolve_profile(&profiles, item.agent.as_deref()).cloned();
+                (item, res)
+            })
+            .collect();
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBAGENTS));
+        let active_scopes: ActiveEditScopes = Arc::new(Mutex::new(Vec::new()));
+        let scope_notify = Arc::new(tokio::sync::Notify::new());
+        let mut slot_seq: u64 = 0;
+
+        let futs = resolved.into_iter().map(|(item, prof_res)| {
+            let sem = Arc::clone(&sem);
+            let active_scopes = Arc::clone(&active_scopes);
+            let scope_notify = Arc::clone(&scope_notify);
+            let budget = budget.clone();
+            slot_seq += 1;
+            let slot_id = slot_seq;
+            async move {
+                let label = item
+                    .agent
+                    .clone()
+                    .unwrap_or_else(|| "general".to_string());
+                let profile = match prof_res {
+                    Ok(p) => p,
+                    Err(e) => return (label, Err(e)),
+                };
+                if token.is_cancelled() {
+                    return (label, Err("cancelled by user before launch".to_string()));
+                }
+                if self.spend_capped(&budget).await {
+                    return (
+                        label,
+                        Err("spend cap reached before subagent launch".to_string()),
+                    );
+                }
+
+                let is_edit = profile.mode == AgentMode::Edit;
+                let scopes = item.scope_paths.clone();
+
+                // Wait for any conflicting in-flight edit scope BEFORE taking a
+                // concurrency slot so blocked writers never starve readers.
+                struct ScopeGuard {
+                    slot_id: u64,
+                    scopes: ActiveEditScopes,
+                    notify: Arc<tokio::sync::Notify>,
+                    active: bool,
+                }
+                impl Drop for ScopeGuard {
+                    fn drop(&mut self) {
+                        if !self.active {
+                            return;
+                        }
+                        if let Ok(mut guard) = self.scopes.try_lock() {
+                            guard.retain(|(id, _)| *id != self.slot_id);
+                            self.notify.notify_waiters();
+                        }
+                    }
+                }
+
+                let mut _scope_guard = ScopeGuard {
+                    slot_id,
+                    scopes: Arc::clone(&active_scopes),
+                    notify: Arc::clone(&scope_notify),
+                    active: false,
+                };
+
+                if is_edit {
+                    loop {
+                        if token.is_cancelled() {
+                            return (label, Err("cancelled by user while queued".to_string()));
+                        }
+                        let notified = scope_notify.notified();
+                        {
+                            let mut active = active_scopes.lock().await;
+                            let conflict = active
+                                .iter()
+                                .any(|(_, other)| edit_scopes_conflict(&scopes, other));
+                            if !conflict {
+                                active.push((slot_id, scopes.clone()));
+                                _scope_guard.active = true;
+                                break;
+                            }
+                        }
+                        tokio::select! {
+                            () = notified => {}
+                            () = token.cancelled() => {
+                                return (label, Err("cancelled by user while queued".to_string()));
+                            }
+                        }
+                    }
+                }
+
+                let permit = tokio::select! {
+                    p = sem.acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => return (label, Err("scheduler closed".to_string())),
+                    },
+                    () = token.cancelled() => {
+                        return (label, Err("cancelled by user while queued".to_string()));
+                    }
+                };
+
+                let budget_turns = item.budget_turns.unwrap_or(profile.max_turns);
+                let result = self
+                    .spawn_subagent_with_profile(
+                        &item.goal,
+                        &profile,
+                        budget_turns,
+                        scopes,
+                        token,
+                        sink,
+                    )
+                    .await
+                    .map_err(|e| e.to_string());
+
+                drop(permit);
+                if _scope_guard.active {
+                    let mut active = active_scopes.lock().await;
+                    active.retain(|(id, _)| *id != slot_id);
+                    _scope_guard.active = false;
+                    scope_notify.notify_waiters();
+                }
+
+                (profile.name, result)
+            }
+        });
+
+        futures_util::future::join_all(futs).await
+    }
+
+    /// Backward-compatible wrapper used by existing unit tests (defaults to `general` profile).
+    #[cfg(test)]
     async fn spawn_subagent(
         &self,
         goal: &str,
@@ -1603,14 +2023,63 @@ impl AgentLoop {
         token: &CancellationToken,
         sink: &Arc<dyn AgentEventSink>,
     ) -> Result<String> {
-        use crate::subagents::{SubagentTask, render_subagent_summary};
+        let profiles = self.available_profiles().await;
+        let profile = resolve_profile(&profiles, Some("general"))
+            .map_err(anyhow::Error::msg)?
+            .clone();
+        self.spawn_subagent_with_profile(goal, &profile, budget_turns, Vec::new(), token, sink)
+            .await
+    }
 
-        let task = SubagentTask::new(goal, budget_turns);
-        let chat = crate::tools::build_chat_handle("subagent-child", None)?;
+    /// Spawn a child loop with a named profile, fresh in-memory context,
+    /// defense-in-depth tool filtering, optional model override, timeout,
+    /// and tagged `Subagent*` lifecycle events. Parent sees summary only.
+    async fn spawn_subagent_with_profile(
+        &self,
+        goal: &str,
+        profile: &AgentProfile,
+        budget_turns: u32,
+        scope_paths: Vec<String>,
+        token: &CancellationToken,
+        sink: &Arc<dyn AgentEventSink>,
+    ) -> Result<String> {
+        let id_num = self.subagent_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let run_id = format!("sa-{id_num}");
+        let mut task = SubagentTask::new(goal, budget_turns);
+        task.agent = profile.name.clone();
+        task.mode = profile.mode;
+        task.scope_paths = crate::subagents::normalize_scope_paths(&scope_paths);
+
+        let started_at = std::time::Instant::now();
+        sink.on_event(AgentEvent::SubagentStarted {
+            id: run_id.clone(),
+            agent: profile.name.clone(),
+            mode: profile.mode.as_str().to_string(),
+            goal: task.goal.clone(),
+            budget_turns: task.budget_turns,
+        })
+        .await;
+
+        let chat = crate::tools::build_chat_handle(&format!("subagent-{run_id}"), None)?;
+        let mut child_prompt = profile.system_prompt.clone();
+        if !task.scope_paths.is_empty() && profile.mode == AgentMode::Edit {
+            child_prompt.push_str(&format!(
+                "\n\nSCOPE RESTRICTION: Only edit files inside these relative paths: {}.",
+                task.scope_paths.join(", ")
+            ));
+        }
+        chat.replace_system_head(&child_prompt).await;
+
+        let child_provider = if let Some(model_override) = profile.model.as_deref() {
+            self.extraction_provider(model_override).await
+        } else {
+            self.provider.read().await.clone()
+        };
+
         let child = AgentLoop {
             chat,
             tools: self.tools.clone(),
-            provider: RwLock::new(self.provider.read().await.clone()),
+            provider: RwLock::new(child_provider),
             config_manager: self.config_manager.clone(),
             usage: Arc::new(Mutex::new(crate::usage::UsageLedger::new())),
             cancel: std::sync::Mutex::new(token.clone()),
@@ -1618,7 +2087,7 @@ impl AgentLoop {
             // Deliberately memory-free: a fresh child context neither reads
             // long-term state nor saves into it; findings return via summary.
             memory_store: None,
-            provider_id: std::sync::Mutex::new(String::new()),
+            provider_id: std::sync::Mutex::new(self.provider_id_label()),
             last_extraction: std::sync::Mutex::new((None, 0)),
             memory_enabled: std::sync::Mutex::new(true),
             pending_questions: Mutex::new(HashMap::new()),
@@ -1634,47 +2103,92 @@ impl AgentLoop {
             workspace_store: None,
             // …and its permission policy, so delegation is not a way around it.
             permission_guard: self.permission_guard.clone(),
+            tool_filter: Some(ToolFilter::from_profile(profile)),
+            scope_paths: task.scope_paths.clone(),
+            subagent_seq: AtomicU64::new(0),
+            workspace_write_lock: Arc::clone(&self.workspace_write_lock),
             run_lock: tokio::sync::Mutex::new(()),
         };
-        // Child budget: its own turn cap, single segment, no auto-continue.
-        // Raw child output stays out of the parent context — the summary below
-        // is the only thing that flows back — but the child's tool/thinking
-        // events are mirrored to the parent sink, otherwise the UI looks hung
-        // for the whole subagent run. Boxed: the child segment can dispatch
-        // back into `spawn_subagent`, so the future must not grow unboundedly
-        // (E0733).
+
         let collecting = Arc::new(SummarySink::default());
-        let mirror: Arc<dyn AgentEventSink> = Arc::new(MirroredSink {
-            summary: Arc::clone(&collecting),
-            parent: Arc::clone(sink),
-        });
+        let tagged = Arc::new(SubagentEventSink::new(
+            run_id.clone(),
+            Arc::clone(&collecting),
+            Arc::clone(sink),
+        ));
+        let tagged_dyn: Arc<dyn AgentEventSink> = tagged.clone();
         let child_budget = child.budget().await;
-        let outcome = Box::pin(child.run_segment(
-            ConversationItem::user(task.goal.as_str()),
-            mirror,
-            1,
-            Some(task.budget_turns),
-            &child_budget,
-            token,
-        ))
+
+        let outcome_res = tokio::time::timeout(
+            std::time::Duration::from_secs(SUBAGENT_TIMEOUT_SECS),
+            Box::pin(child.run_segment(
+                ConversationItem::user(task.goal.as_str()),
+                tagged_dyn,
+                1,
+                Some(task.budget_turns),
+                &child_budget,
+                token,
+            )),
+        )
         .await;
-        // Merge child usage into the parent ledger so subagent spend counts
-        // toward the parent's cap and totals. The child ledger is
-        // local to this call and its segment has finished, so holding both
-        // guards briefly here cannot deadlock against the parent paths
-        // (which never touch a child ledger).
-        let outcome = outcome;
-        {
+
+        // Always merge child usage into the parent ledger (even on error or timeout).
+        let (child_cost, child_tokens) = {
             let child_ledger = child.usage.lock().await;
+            let snap = child_ledger.snapshot();
             let mut parent_ledger = self.usage.lock().await;
             parent_ledger.merge(&child_ledger);
+            (snap.cost_usd, snap.total_tokens)
+        };
+        let duration_ms = started_at.elapsed().as_millis() as u64;
+        let turns_used = tagged.turns_used();
+
+        match outcome_res {
+            Ok(Ok(outcome)) => {
+                let findings = outcome
+                    .wrap_up_text
+                    .or_else(|| collecting.last_text())
+                    .unwrap_or_else(|| "(no findings returned)".to_string());
+                let summary = render_subagent_summary(&task, &findings);
+                sink.on_event(AgentEvent::SubagentCompleted {
+                    id: run_id,
+                    agent: profile.name.clone(),
+                    summary: findings,
+                    turns_used,
+                    cost_usd: child_cost,
+                    total_tokens: child_tokens,
+                    duration_ms,
+                })
+                .await;
+                Ok(summary)
+            }
+            Ok(Err(err)) => {
+                let msg = err.to_string();
+                sink.on_event(AgentEvent::SubagentFailed {
+                    id: run_id,
+                    agent: profile.name.clone(),
+                    error: msg.clone(),
+                    turns_used,
+                    cost_usd: child_cost,
+                    duration_ms,
+                })
+                .await;
+                Err(err)
+            }
+            Err(_) => {
+                let msg = format!("timed out after {SUBAGENT_TIMEOUT_SECS}s");
+                sink.on_event(AgentEvent::SubagentFailed {
+                    id: run_id,
+                    agent: profile.name.clone(),
+                    error: msg.clone(),
+                    turns_used,
+                    cost_usd: child_cost,
+                    duration_ms,
+                })
+                .await;
+                anyhow::bail!("{msg}")
+            }
         }
-        let outcome = outcome?;
-        let findings = outcome
-            .wrap_up_text
-            .or_else(|| collecting.last_text())
-            .unwrap_or_else(|| "(no findings returned)".to_string());
-        Ok(render_subagent_summary(&task, &findings))
     }
 
     /// Record one provider turn in the usage ledger (§5.6-B) and emit
@@ -1852,6 +2366,219 @@ impl AgentLoop {
     /// above the configured threshold into one summary item (system head +
     /// the newest tail kept verbatim), and the open-todo list is re-injected
     /// so the next segment resumes without re-reading raw dumps.
+    /// Active Swarm mode: **Plan → Parallel Fan-Out → Synthesize**.
+    ///
+    /// Unlike passive prompt-based delegation (which smaller/free models often
+    /// skip), Swarm mode drives orchestration in Rust:
+    /// 1. Planner turn offers **only** `plan_tasks` (no file/shell/web tools),
+    ///    forcing decomposition into 1–8 independent subtasks.
+    /// 2. All planned subtasks execute immediately through the conflict-safe
+    ///    parallel [`Self::run_subagent_tasks`] scheduler.
+    /// 3. The parent loop synthesizes the compact summaries (and can verify or
+    ///    polish files) into the final answer.
+    ///
+    /// If the planner emits no valid `plan_tasks` call, falls back gracefully
+    /// to a normal single-agent turn so Swarm mode never crashes.
+    pub async fn send_user_message_swarm_parts(
+        &self,
+        parts: Vec<xai_grok_sampling_types::ContentPart>,
+        sink: Arc<dyn AgentEventSink>,
+    ) -> Result<()> {
+        let _run_guard = match tokio::time::timeout(
+            std::time::Duration::from_secs(RUN_LOCK_WAIT_SECS),
+            self.run_lock.lock(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(anyhow::anyhow!(
+                    "A run is already in progress for this session - stop it first"
+                ));
+            }
+        };
+        let budget = self.budget().await;
+        let token = self.reset_cancel_token();
+        self.usage.lock().await.reset();
+        if let Ok(mut asked) = self.questions_asked.lock() {
+            *asked = 0;
+        }
+        if let Ok(mut acted) = self.acted.lock() {
+            *acted = false;
+        }
+
+        let user_text: String = parts
+            .iter()
+            .filter_map(|p| match p {
+                xai_grok_sampling_types::ContentPart::Text { text } => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let profiles = self.available_profiles().await;
+        let plan_spec = plan_tasks_tool_spec_with_profiles(&profiles);
+
+        // Step 1: Plan (fresh chat, ONLY `plan_tasks` tool offered).
+        sink.on_event(AgentEvent::TurnStarted { turn: 1 }).await;
+        sink.on_event(AgentEvent::ThinkingStarted { turn: 1 }).await;
+        sink.on_event(AgentEvent::ThinkingStep {
+            turn: 1,
+            text: "Swarm planner decomposing task into parallel subtasks…".to_string(),
+        })
+        .await;
+
+        let planner_chat = crate::tools::build_chat_handle("swarm-planner", None)?;
+        planner_chat
+            .replace_system_head(
+                "You are the Maverick Swarm Orchestrator planner. Call `plan_tasks` to split \
+                 the user's request into independent parallel subtasks (typically 2-5 when the \
+                 request has multiple parts, or 1 for a simple request). Use `researcher` or \
+                 `reviewer` for read-only research/analysis, and `coder` with explicit \
+                 non-overlapping `scope_paths` for file edits. Whenever 2+ `coder` tasks create \
+                 or edit related files (e.g. HTML/CSS/JS modules), fill in `contract` with the \
+                 exact shared filenames, DOM IDs, and exported function names/signatures so every \
+                 worker wires together cleanly on the first try. Do not solve the task yourself — \
+                 call `plan_tasks` immediately.",
+            )
+            .await;
+        planner_chat.push_user_message(ConversationItem::user(user_text.as_str()));
+
+        let planned_tasks: Option<Vec<SubagentArgs>> = match planner_chat
+            .build_request(
+                vec![plan_spec],
+                None,
+                false,
+                None,
+                "swarm-plan".to_string(),
+                "swarm-plan-1".to_string(),
+            )
+            .await
+        {
+            Some(req) => {
+                let provider = self.provider.read().await.clone();
+                match tokio::select! {
+                    biased;
+                    r = provider.complete(req) => r,
+                    () = token.cancelled() => {
+                        sink.on_event(AgentEvent::Cancelled { segment: 1 }).await;
+                        anyhow::bail!("run cancelled by user");
+                    }
+                } {
+                    Ok(resp) => {
+                        self.record_usage(1, 1, &resp, &sink, &budget).await;
+                        let call = resp
+                            .tool_calls()
+                            .iter()
+                            .find(|c| c.name == PLAN_TASKS_TOOL_NAME);
+                        match call {
+                            Some(c) => {
+                                let raw_args = c.arguments.to_string();
+                                let parsed = serde_json::from_str::<serde_json::Value>(&raw_args)
+                                    .or_else(|err| {
+                                        repair_tool_arguments(&raw_args).ok_or(err)
+                                    });
+                                match parsed.ok().and_then(|v| parse_plan_tasks_args(&v).ok()) {
+                                    Some((mut tasks, contract)) if !tasks.is_empty() => {
+                                        // Inject the shared interface contract into every task
+                                        // so parallel coders agree on filenames, DOM IDs, and exports.
+                                        if let Some(c) = contract.as_deref() {
+                                            for t in &mut tasks {
+                                                t.goal.push_str(&format!(
+                                                    "\n\nSHARED INTERFACE CONTRACT (follow verbatim):\n{c}"
+                                                ));
+                                            }
+                                        }
+                                        sink.on_event(AgentEvent::ToolCallStarted {
+                                            name: PLAN_TASKS_TOOL_NAME.to_string(),
+                                            args: raw_args,
+                                        })
+                                        .await;
+                                        let plan_summary = tasks
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, t)| {
+                                                let first_line = t
+                                                    .goal
+                                                    .lines()
+                                                    .next()
+                                                    .unwrap_or(&t.goal);
+                                                format!(
+                                                    "{}. [{}] {first_line}",
+                                                    i + 1,
+                                                    t.agent.as_deref().unwrap_or("general")
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        sink.on_event(AgentEvent::ToolCallCompleted {
+                                            name: PLAN_TASKS_TOOL_NAME.to_string(),
+                                            output: plan_summary,
+                                        })
+                                        .await;
+                                        Some(tasks)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            None => None,
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "swarm planner failed; falling back to single agent");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        // Fallback: if planner produced no valid tasks, run normally.
+        let Some(tasks) = planned_tasks else {
+            sink.on_event(AgentEvent::ThinkingStep {
+                turn: 1,
+                text: "Planner produced no task list — running normally.".to_string(),
+            })
+            .await;
+            let _ = self
+                .run_segment(
+                    ConversationItem::user_with_parts(parts),
+                    sink,
+                    1,
+                    None,
+                    &budget,
+                    &token,
+                )
+                .await?;
+            return Ok(());
+        };
+
+        // Step 2: Parallel fan-out via our conflict-safe scheduler.
+        let entries = self.run_subagent_tasks(tasks, &token, &sink).await;
+        let batch_summary = render_subagent_batch_summary(&entries);
+
+        // Step 3: Record original prompt + compact results, then synthesize/verify.
+        self.chat
+            .push_user_message(ConversationItem::user_with_parts(parts));
+        let synth_prompt = format!(
+            "Swarm subagents have finished executing in parallel. Here are their compact summaries:\n\n\
+             {batch_summary}\n\n\
+             Review the results, quickly fix/verify anything missing or broken, and give the user \
+             a clear, concise final answer."
+        );
+        let _ = self
+            .run_segment(
+                ConversationItem::user(synth_prompt),
+                sink,
+                1,
+                None,
+                &budget,
+                &token,
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn send_user_message_auto(
         &self,
         text: &str,
@@ -2322,6 +3049,10 @@ mod tests {
             session_workspace: RwLock::new(None),
             workspace_store: None,
             permission_guard: None,
+            tool_filter: None,
+            scope_paths: Vec::new(),
+            subagent_seq: AtomicU64::new(0),
+            workspace_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             run_lock: tokio::sync::Mutex::new(()),
         });
         (agent, manager)
@@ -4059,5 +4790,486 @@ mod tests {
         assert!(!is_error, "read failed: {text}");
         assert!(text.contains("session-workspace-marker"), "got: {text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_tool_filter_hides_and_blocks_disallowed_tools() {
+        let profiles = crate::subagents::builtin_profiles();
+        let researcher = resolve_profile(&profiles, Some("researcher")).unwrap();
+        let (agent, _sink) = build_agent(vec![], true).await;
+        let provider = agent.provider.read().await.clone();
+        let child = AgentLoop::new(agent.chat.clone(), agent.tools.clone(), provider)
+            .with_subagent_depth(1)
+            .with_tool_filter(ToolFilter::from_profile(researcher));
+
+        let spec_names: Vec<String> = child
+            .tool_specs()
+            .await
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(spec_names.iter().any(|n| n == "read_file"));
+        assert!(!spec_names.iter().any(|n| n == "write_to_file"));
+        assert!(!spec_names.iter().any(|n| n == "run_terminal_cmd"));
+        assert!(!spec_names.iter().any(|n| n == SUBAGENT_TOOL_NAME));
+        assert!(!spec_names.iter().any(|n| n == SUBAGENTS_BATCH_TOOL_NAME));
+
+        let sink_dyn: Arc<dyn AgentEventSink> = Arc::new(CollectingSink::default());
+        let token = CancellationToken::new();
+        let (msg, is_err) = child
+            .dispatch_tool_call(
+                "write_to_file",
+                &serde_json::json!({"path": "nope.txt", "content": "x"}),
+                "t-block",
+                &token,
+                &sink_dyn,
+            )
+            .await;
+        assert!(is_err);
+        assert!(msg.contains("not permitted"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn subagent_scope_paths_blocks_out_of_scope_writes() {
+        let (agent, _sink) = ask_test_agent().await;
+        let dir = std::env::temp_dir().join(format!("mws-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/allowed")).unwrap();
+        std::fs::create_dir_all(dir.join("src/blocked")).unwrap();
+        agent.set_session_workspace(Some(dir.clone())).await;
+
+        let provider = agent.provider.read().await.clone();
+        let child = AgentLoop::new(agent.chat.clone(), agent.tools.clone(), provider)
+            .with_subagent_depth(1)
+            .with_scope_paths(vec!["src/allowed".into()]);
+        child.set_session_workspace(Some(dir.clone())).await;
+
+        let sink_dyn: Arc<dyn AgentEventSink> = Arc::new(CollectingSink::default());
+        let token = CancellationToken::new();
+
+        let (ok_msg, ok_err) = child
+            .dispatch_tool_call(
+                "write_to_file",
+                &serde_json::json!({"path": "src/allowed/a.txt", "content": "ok"}),
+                "t-ok",
+                &token,
+                &sink_dyn,
+            )
+            .await;
+        assert!(!ok_err, "expected allowed write to succeed: {ok_msg}");
+
+        let (bad_msg, bad_err) = child
+            .dispatch_tool_call(
+                "write_to_file",
+                &serde_json::json!({"path": "src/blocked/b.txt", "content": "no"}),
+                "t-bad",
+                &token,
+                &sink_dyn,
+            )
+            .await;
+        assert!(bad_err);
+        assert!(bad_msg.contains("outside this subagent's declared scope_paths"), "got: {bad_msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_emits_tagged_lifecycle_events() {
+        let script = vec![
+            ScriptedTurn {
+                text: "delegating",
+                tool_calls: vec![(
+                    SUBAGENT_TOOL_NAME,
+                    r#"{"goal":"inspect auth","agent":"researcher","budget_turns":3}"#,
+                )],
+            },
+            ScriptedTurn {
+                text: "auth looks clean",
+                tool_calls: vec![],
+            },
+            ScriptedTurn {
+                text: "done",
+                tool_calls: vec![],
+            },
+        ];
+        let (agent, sink) = build_agent(script, true).await;
+        agent
+            .send_user_message("check auth", sink.clone())
+            .await
+            .expect("run succeeds");
+
+        let events = sink.events();
+        let started_id = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::SubagentStarted { id, agent, mode, .. } => {
+                    assert_eq!(agent, "researcher");
+                    assert_eq!(mode, "read_only");
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .expect("SubagentStarted emitted");
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::SubagentCompleted { id, agent, summary, .. }
+                    if id == &started_id && agent == "researcher" && summary.contains("auth looks clean")
+            )),
+            "SubagentCompleted matches SubagentStarted id"
+        );
+    }
+
+    #[tokio::test]
+    async fn subagents_batch_runs_parallel_and_isolates_partial_failure() {
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        struct ParallelProbeProvider {
+            active: Arc<std::sync::atomic::AtomicUsize>,
+            max_seen: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for ParallelProbeProvider {
+            fn id(&self) -> &str {
+                "parallel-probe"
+            }
+            fn name(&self) -> &str {
+                "Parallel Probe"
+            }
+            fn kind(&self) -> crate::providers::ProviderKind {
+                crate::providers::ProviderKind::OpenAi
+            }
+            fn capabilities(&self) -> crate::providers::ProviderCapabilities {
+                crate::providers::ProviderCapabilities::default()
+            }
+            fn context_window(&self) -> u64 {
+                128_000
+            }
+            async fn complete(
+                &self,
+                _req: ConversationRequest,
+            ) -> anyhow::Result<xai_grok_sampling_types::ConversationResponse> {
+                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_seen.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(response_for_full("ok parallel", vec![], None, None))
+            }
+        }
+
+        let chat = crate::tools::build_chat_handle("batch-test", None).unwrap();
+        let tools = crate::tools::build_tool_bridge().await.unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(ParallelProbeProvider {
+            active: Arc::clone(&active),
+            max_seen: Arc::clone(&max_seen),
+        });
+        let agent = AgentLoop::new(chat, tools, provider);
+        let sink = Arc::new(CollectingSink::default());
+        let sink_dyn: Arc<dyn AgentEventSink> = sink.clone();
+        let token = CancellationToken::new();
+
+        let (out, all_failed) = agent
+            .dispatch_subagent_batch(
+                &serde_json::json!({
+                    "tasks": [
+                        {"goal": "read A", "agent": "researcher"},
+                        {"goal": "read B", "agent": "reviewer"},
+                        {"goal": "typo agent", "agent": "nonexistent_role"}
+                    ]
+                }),
+                &token,
+                &sink_dyn,
+            )
+            .await;
+
+        assert!(!all_failed, "valid siblings should succeed: {out}");
+        assert!(out.contains("Task 1 (researcher)"), "got: {out}");
+        assert!(out.contains("Task 2 (reviewer)"), "got: {out}");
+        assert!(out.contains("[SUBAGENT_ERROR]"), "got: {out}");
+        assert!(
+            max_seen.load(Ordering::SeqCst) >= 2,
+            "read-only tasks must run concurrently; max_seen={}",
+            max_seen.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn subagents_batch_serializes_conflicting_edits() {
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        struct EditProbeProvider {
+            active: Arc<std::sync::atomic::AtomicUsize>,
+            max_seen: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for EditProbeProvider {
+            fn id(&self) -> &str {
+                "edit-probe"
+            }
+            fn name(&self) -> &str {
+                "Edit Probe"
+            }
+            fn kind(&self) -> crate::providers::ProviderKind {
+                crate::providers::ProviderKind::OpenAi
+            }
+            fn capabilities(&self) -> crate::providers::ProviderCapabilities {
+                crate::providers::ProviderCapabilities::default()
+            }
+            fn context_window(&self) -> u64 {
+                128_000
+            }
+            async fn complete(
+                &self,
+                _req: ConversationRequest,
+            ) -> anyhow::Result<xai_grok_sampling_types::ConversationResponse> {
+                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_seen.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(response_for_full("ok edit", vec![], None, None))
+            }
+        }
+
+        let chat = crate::tools::build_chat_handle("edit-conflict-test", None).unwrap();
+        let tools = crate::tools::build_tool_bridge().await.unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(EditProbeProvider {
+            active: Arc::clone(&active),
+            max_seen: Arc::clone(&max_seen),
+        });
+        let agent = AgentLoop::new(chat, tools, provider);
+        let sink = Arc::new(CollectingSink::default());
+        let sink_dyn: Arc<dyn AgentEventSink> = sink.clone();
+        let token = CancellationToken::new();
+
+        // Overlapping scopes MUST serialize (max_seen == 1).
+        let (_out, all_failed) = agent
+            .dispatch_subagent_batch(
+                &serde_json::json!({
+                    "tasks": [
+                        {"goal": "edit A", "agent": "coder", "scope_paths": ["src/auth"]},
+                        {"goal": "edit B", "agent": "coder", "scope_paths": ["src/auth/jwt.rs"]}
+                    ]
+                }),
+                &token,
+                &sink_dyn,
+            )
+            .await;
+        assert!(!all_failed);
+        assert_eq!(
+            max_seen.load(Ordering::SeqCst),
+            1,
+            "overlapping edit scopes must serialize"
+        );
+
+        // Disjoint scopes MUST run concurrently (max_seen >= 2).
+        max_seen.store(0, Ordering::SeqCst);
+        let (_out, all_failed) = agent
+            .dispatch_subagent_batch(
+                &serde_json::json!({
+                    "tasks": [
+                        {"goal": "edit A", "agent": "coder", "scope_paths": ["src/auth"]},
+                        {"goal": "edit B", "agent": "coder", "scope_paths": ["src/billing"]}
+                    ]
+                }),
+                &token,
+                &sink_dyn,
+            )
+            .await;
+        assert!(!all_failed);
+        assert!(
+            max_seen.load(Ordering::SeqCst) >= 2,
+            "disjoint edit scopes should run concurrently"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_segment_parallelizes_multiple_subagent_calls_in_one_turn() {
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let parent_turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        struct MultiCallProbeProvider {
+            active: Arc<std::sync::atomic::AtomicUsize>,
+            max_seen: Arc<std::sync::atomic::AtomicUsize>,
+            parent_turn: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for MultiCallProbeProvider {
+            fn id(&self) -> &str {
+                "multi-call-probe"
+            }
+            fn name(&self) -> &str {
+                "Multi Call Probe"
+            }
+            fn kind(&self) -> crate::providers::ProviderKind {
+                crate::providers::ProviderKind::OpenAi
+            }
+            fn capabilities(&self) -> crate::providers::ProviderCapabilities {
+                crate::providers::ProviderCapabilities::default()
+            }
+            fn context_window(&self) -> u64 {
+                128_000
+            }
+            async fn complete(
+                &self,
+                req: ConversationRequest,
+            ) -> anyhow::Result<xai_grok_sampling_types::ConversationResponse> {
+                // Only the parent loop is offered `subagent`.
+                let is_parent = req.tools.iter().any(|t| t.name == SUBAGENT_TOOL_NAME);
+                if is_parent {
+                    let t = self.parent_turn.fetch_add(1, Ordering::SeqCst);
+                    if t == 0 {
+                        return Ok(response_for_full(
+                            "delegating two subagents",
+                            vec![
+                                xai_grok_sampling_types::ToolCall {
+                                    id: "call-a".into(),
+                                    name: SUBAGENT_TOOL_NAME.to_string(),
+                                    arguments: r#"{"goal":"check A","agent":"researcher"}"#.into(),
+                                },
+                                xai_grok_sampling_types::ToolCall {
+                                    id: "call-b".into(),
+                                    name: SUBAGENT_TOOL_NAME.to_string(),
+                                    arguments: r#"{"goal":"check B","agent":"reviewer"}"#.into(),
+                                },
+                            ],
+                            None,
+                            None,
+                        ));
+                    }
+                    return Ok(response_for_full("synthesized", vec![], None, None));
+                }
+                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_seen.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(response_for_full("child done", vec![], None, None))
+            }
+        }
+
+        let chat = crate::tools::build_chat_handle("multi-subagent-turn", None).unwrap();
+        let tools = crate::tools::build_tool_bridge().await.unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(MultiCallProbeProvider {
+            active: Arc::clone(&active),
+            max_seen: Arc::clone(&max_seen),
+            parent_turn: Arc::clone(&parent_turn),
+        });
+        let agent = AgentLoop::new(chat, tools, provider);
+        let sink = Arc::new(CollectingSink::default());
+        agent
+            .send_user_message("check both", sink.clone())
+            .await
+            .expect("run succeeds");
+
+        assert!(
+            max_seen.load(Ordering::SeqCst) >= 2,
+            "multiple subagent calls in one turn must run concurrently; max_seen={}",
+            max_seen.load(Ordering::SeqCst)
+        );
+        let completed_count = sink
+            .events()
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolCallCompleted { name, .. } if name == SUBAGENT_TOOL_NAME))
+            .count();
+        assert_eq!(completed_count, 2, "both subagent tool calls complete cleanly");
+    }
+
+    #[tokio::test]
+    async fn swarm_mode_plans_fans_out_parallel_and_synthesizes() {
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let synth_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        struct SwarmProbeProvider {
+            active: Arc<std::sync::atomic::AtomicUsize>,
+            max_seen: Arc<std::sync::atomic::AtomicUsize>,
+            synth_seen: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for SwarmProbeProvider {
+            fn id(&self) -> &str {
+                "swarm-probe"
+            }
+            fn name(&self) -> &str {
+                "Swarm Probe"
+            }
+            fn kind(&self) -> crate::providers::ProviderKind {
+                crate::providers::ProviderKind::OpenAi
+            }
+            fn capabilities(&self) -> crate::providers::ProviderCapabilities {
+                crate::providers::ProviderCapabilities::default()
+            }
+            fn context_window(&self) -> u64 {
+                128_000
+            }
+            async fn complete(
+                &self,
+                req: ConversationRequest,
+            ) -> anyhow::Result<xai_grok_sampling_types::ConversationResponse> {
+                // Planner request offers ONLY `plan_tasks`.
+                if req.tools.len() == 1 && req.tools[0].name == PLAN_TASKS_TOOL_NAME {
+                    return Ok(response_for_full(
+                        "",
+                        vec![xai_grok_sampling_types::ToolCall {
+                            id: "plan-1".into(),
+                            name: PLAN_TASKS_TOOL_NAME.to_string(),
+                            arguments: r#"{"tasks":[{"goal":"research blood lang","agent":"researcher"},{"goal":"build game","agent":"coder","scope_paths":["game"]}]}"#.into(),
+                        }],
+                        None,
+                        None,
+                    ));
+                }
+                // Synthesis request on parent sees `subagents`.
+                if req.tools.iter().any(|t| t.name == SUBAGENTS_BATCH_TOOL_NAME) {
+                    self.synth_seen.store(true, Ordering::SeqCst);
+                    return Ok(response_for_full("Swarm complete!", vec![], None, None));
+                }
+                // Child workers execute concurrently.
+                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_seen.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(response_for_full("child finished", vec![], None, None))
+            }
+        }
+
+        let chat = crate::tools::build_chat_handle("swarm-mode-test", None).unwrap();
+        let tools = crate::tools::build_tool_bridge().await.unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(SwarmProbeProvider {
+            active: Arc::clone(&active),
+            max_seen: Arc::clone(&max_seen),
+            synth_seen: Arc::clone(&synth_seen),
+        });
+        let agent = AgentLoop::new(chat, tools, provider);
+        let sink = Arc::new(CollectingSink::default());
+        agent
+            .send_user_message_swarm_parts(
+                vec![xai_grok_sampling_types::ContentPart::Text {
+                    text: Arc::from("Research blood lang and build a 3D racing game"),
+                }],
+                sink.clone(),
+            )
+            .await
+            .expect("swarm run succeeds");
+
+        assert!(synth_seen.load(Ordering::SeqCst), "synthesis turn ran");
+        assert!(
+            max_seen.load(Ordering::SeqCst) >= 2,
+            "swarm children ran concurrently; max_seen={}",
+            max_seen.load(Ordering::SeqCst)
+        );
+        let started = sink
+            .events()
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::SubagentStarted { .. }))
+            .count();
+        assert_eq!(started, 2, "both planned subagents emitted SubagentStarted");
     }
 }

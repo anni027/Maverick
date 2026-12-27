@@ -835,9 +835,10 @@ async fn prepare_grep(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            let msg = format!("Error calling tool: ripgrep (rg) failed to start: {e}");
             return Ok(GrepStep::Early(GrepSearchOutput {
-                stdout: Vec::new(),
-                stderr: format!("Error calling tool: {}", e).into_bytes(),
+                stdout: msg.clone().into_bytes(),
+                stderr: msg.into_bytes(),
                 exit_code: -1,
                 match_count: 0,
                 file_matches: Vec::new(),

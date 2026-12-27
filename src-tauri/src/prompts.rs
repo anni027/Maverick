@@ -20,9 +20,18 @@ state-changing tool calls until the gaps are closed. Bundle every independent qu
 everything, including small details (style, \
 length, naming, format): trivial unknowns get questions, not silent defaults. Look up facts yourself (read \
 files, docs, code); ask the user about intent, taste, and decisions. Follow-up rounds are normal when answers \
-open new dimensions — stopping while dimensions are still open is a failure. Quick \
-read-only recon (listing files, reading a file to shape options) is allowed while briefing. Never fill a \
+open new dimensions — stopping while dimensions are still open is a failure. Quick read-only recon (listing files, reading a file to shape options) is allowed while briefing. Never fill a \
 requested artifact with invented or placeholder content unless the user said 'surprise me' or 'just an example'.";
+
+/// Orchestration guidance placed at the **end** of the system head (after any
+/// large OpenUI instructions) so it is not drowned out on multi-part prompts.
+pub const ORCHESTRATION_SYSTEM_BLOCK: &str = "ORCHESTRATION (SUBAGENTS): \
+Before running multiple searches or edits yourself, check if the request spans 2 or more distinct files, \
+modules, or areas (for example: backend + frontend + docs, auditing multiple files, or implementing independent \
+changes). If it does, call the `subagents` tool FIRST to run one focused worker per area in parallel (use \
+`researcher` or `reviewer` for read-only analysis; use `coder` with explicit non-overlapping `scope_paths` \
+for concurrent edits), then synthesize their compact summaries. Only skip `subagents` for quick single-file \
+or single-step requests.";
 
 /// Reminder appended (as a user turn) when the budget warning fires on an
 /// automation-heavy segment: nudge the model toward backgrounding leftovers.
@@ -40,5 +49,7 @@ mod tests {
         assert!(AUTOMATION_SYSTEM_ADDENDUM.contains("surprise me"));
         // The old "decide it yourself" license for guessing is gone.
         assert!(!AUTOMATION_SYSTEM_ADDENDUM.contains("reasonably decide yourself"));
+        assert!(ORCHESTRATION_SYSTEM_BLOCK.contains("ORCHESTRATION (SUBAGENTS):"));
+        assert!(ORCHESTRATION_SYSTEM_BLOCK.contains("`subagents`"));
     }
 }

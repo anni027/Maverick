@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { open } from '@tauri-apps/plugin-dialog';
 import { ChevronIcon, FileIcon, FolderIcon, PanelIcon } from './icons';
 
 export interface WorkspaceEntry {
@@ -12,6 +13,7 @@ export interface WorkspaceEntry {
 interface WorkspacePanelProps {
   sessionId: string;
   onClose: () => void;
+  docked?: boolean;
 }
 
 function fmtBytes(n?: number | null): string {
@@ -22,11 +24,12 @@ function fmtBytes(n?: number | null): string {
 }
 
 /// Right-hand workspace panel: session workspace root + navigable file tree.
-export default function WorkspacePanel({ sessionId, onClose }: WorkspacePanelProps) {
+export default function WorkspacePanel({ sessionId, onClose, docked = false }: WorkspacePanelProps) {
   const [root, setRoot] = useState('');
   const [cwd, setCwd] = useState('');
   const [entries, setEntries] = useState<WorkspaceEntry[]>([]);
   const [loading, setLoading] = useState(false);
+  const [choosing, setChoosing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async (path: string) => {
@@ -65,14 +68,49 @@ export default function WorkspacePanel({ sessionId, onClose }: WorkspacePanelPro
     return () => { cancelled = true; };
   }, [sessionId, load]);
 
+  // Auto-refresh the file tree when the agent writes or modifies files.
+  useEffect(() => {
+    const onRefresh = () => { void load(cwd); };
+    window.addEventListener('maverick:workspace-refresh', onRefresh);
+    return () => window.removeEventListener('maverick:workspace-refresh', onRefresh);
+  }, [cwd, load]);
+
   const crumbs = cwd.split('/').filter(Boolean);
   const goUp = () => {
     const parent = crumbs.slice(0, -1).join('/');
     void load(parent);
   };
 
+  const chooseWorkspace = async () => {
+    setChoosing(true);
+    setError(null);
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: root || undefined,
+      });
+      if (typeof selected !== 'string' || !selected.trim()) return;
+      if (sessionId) {
+        await invoke('set_session_workspace', { session_id: sessionId, path: selected });
+        const info = await invoke<{ path: string; is_default: boolean }>('get_session_workspace', {
+          session_id: sessionId,
+        });
+        setRoot(info.path);
+      } else {
+        const d = await invoke<string | null>('set_default_workspace', { path: selected });
+        if (d) setRoot(d);
+      }
+      await load('');
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setChoosing(false);
+    }
+  };
+
   return (
-    <aside className="mv-workspace-card liquid-glass">
+<aside className={`mv-workspace-card liquid-glass${docked ? ' mv-workspace-card--docked' : ''}`}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 16px 10px' }}>
         <div style={{ minWidth: 0 }}>
           <div style={{ fontWeight: 650, fontSize: '13.5px', letterSpacing: '-0.01em' }}>Workspace</div>
@@ -85,6 +123,17 @@ export default function WorkspacePanel({ sessionId, onClose }: WorkspacePanelPro
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+          <button
+            type="button"
+            className="btn-ghost btn-ico"
+            onClick={() => void chooseWorkspace()}
+            disabled={choosing}
+            aria-label="Choose workspace folder"
+            title="Choose workspace folder…"
+            style={{ padding: '6px', color: 'var(--muted)' }}
+          >
+            <FolderIcon size={14} />
+          </button>
           <button
             type="button"
             className="btn-ghost btn-ico"
@@ -154,37 +203,60 @@ export default function WorkspacePanel({ sessionId, onClose }: WorkspacePanelPro
           <div className="mono" style={{ padding: '12px 10px', fontSize: '11px', color: 'var(--error)', lineHeight: 1.5 }}>{error}</div>
         )}
         {!loading && !error && entries.length === 0 && (
-          <div style={{ padding: '26px 12px', textAlign: 'center' }}>
-            <div style={{ fontSize: '12.5px', color: 'var(--muted)' }}>This folder is empty</div>
-            <div className="mono" style={{ fontSize: '10.5px', color: 'var(--faint)', marginTop: '4px' }}>
-              Files created by tools appear here
+          <div style={{ padding: '26px 12px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
+            <div>
+              <div style={{ fontSize: '12.5px', color: 'var(--muted)' }}>This folder is empty</div>
+              <div className="mono" style={{ fontSize: '10.5px', color: 'var(--faint)', marginTop: '4px' }}>
+                Files created by tools appear here
+              </div>
             </div>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => void chooseWorkspace()}
+              disabled={choosing}
+              style={{ borderRadius: '999px', fontSize: '11.5px', padding: '6px 12px', border: '1px solid var(--line)' }}
+            >
+              {choosing ? 'Opening…' : 'Choose workspace…'}
+            </button>
           </div>
         )}
-        {entries.map(entry => (
-          <button
-            key={entry.path}
-            type="button"
-            className="mv-ws-row"
-            title={entry.path}
-            onClick={() => {
-              if (entry.is_dir) void load(entry.path);
-            }}
-            style={{ cursor: entry.is_dir ? 'pointer' : 'default' }}
-          >
-            <span style={{ color: entry.is_dir ? 'var(--accent)' : 'var(--faint)', display: 'inline-flex' }}>
-              {entry.is_dir ? <FolderIcon size={15} /> : <FileIcon size={14} />}
-            </span>
-            <span style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {entry.name}
-            </span>
-            {!entry.is_dir && entry.size != null && (
-              <span className="mono" style={{ fontSize: '10px', color: 'var(--faint)', flexShrink: 0 }}>
-                {fmtBytes(entry.size)}
+        {entries.map(entry => {
+          const previewable = !entry.is_dir && /\.(html?|svg|md|markdown)$/i.test(entry.name);
+          return (
+            <button
+              key={entry.path}
+              type="button"
+              className="mv-ws-row"
+              title={previewable ? `Preview ${entry.name}` : entry.path}
+              onClick={() => {
+                if (entry.is_dir) {
+                  void load(entry.path);
+                } else if (previewable) {
+                  window.dispatchEvent(new CustomEvent('maverick:preview-file', { detail: { path: entry.path } }));
+                }
+              }}
+              style={{ cursor: entry.is_dir || previewable ? 'pointer' : 'default' }}
+            >
+              <span style={{ color: entry.is_dir ? 'var(--accent)' : 'var(--faint)', display: 'inline-flex' }}>
+                {entry.is_dir ? <FolderIcon size={15} /> : <FileIcon size={14} />}
               </span>
-            )}
-          </button>
-        ))}
+              <span style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {entry.name}
+              </span>
+              {previewable && (
+                <span className="mono" style={{ fontSize: '9.5px', color: 'var(--muted)', flexShrink: 0 }}>
+                  preview
+                </span>
+              )}
+              {!entry.is_dir && !previewable && entry.size != null && (
+                <span className="mono" style={{ fontSize: '10px', color: 'var(--faint)', flexShrink: 0 }}>
+                  {fmtBytes(entry.size)}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
     </aside>
   );

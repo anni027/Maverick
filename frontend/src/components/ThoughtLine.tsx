@@ -14,6 +14,7 @@ export interface ThoughtLineProps {
   steps?: string[];
   collapsible?: boolean;
   collapseOnSettle?: boolean;
+  defaultOpen?: boolean;
   color?: string;
   glyphColor?: string;
   fontSize?: number;
@@ -52,6 +53,7 @@ const ThoughtLine: React.FC<ThoughtLineProps> = ({
   steps = EMPTY_STEPS,
   collapsible = true,
   collapseOnSettle = true,
+  defaultOpen = false,
   color = 'currentColor',
   glyphColor = '',
   fontSize = 16,
@@ -71,7 +73,7 @@ const ThoughtLine: React.FC<ThoughtLineProps> = ({
 }) => {
   const reduce = useReducedMotion();
   const [autoSettled, setAutoSettled] = useState(false);
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(defaultOpen);
   const isWorking = working && !autoSettled;
   const doneText = doneLabel || (showTimer ? 'Thought for' : 'Done thinking');
   const hasTrace = steps.length > 0;
@@ -96,8 +98,7 @@ const ThoughtLine: React.FC<ThoughtLineProps> = ({
     if (working) setAutoSettled(false);
   }, [working]);
   useEffect(() => {
-    if (isWorking) setOpen(true);
-    else if (collapseOnSettle) setOpen(false);
+    if (!isWorking && collapseOnSettle) setOpen(false);
   }, [isWorking, collapseOnSettle]);
 
   useEffect(() => {

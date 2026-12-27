@@ -318,11 +318,18 @@ pub async fn init_session(
         return Ok(());
     }
 
-    let chat = build_chat_handle(&session_id, Some(state.app_data_dir.clone()))
+    // Share one JsonlChatPersistence handle between the live ChatStateActor and
+    // SessionManager so `get_session_messages` always reads live history instead
+    // of a stale empty snapshot cached before the first message was sent.
+    let persistence = state
+        .session_manager
+        .get_or_create(&session_id)
         .map_err(|e| e.to_string())?;
-    // Warm the session-manager cache so `get_session_messages` peeks hit
-    // instead of opening a new handle per read.
-    let _ = state.session_manager.get_or_create(&session_id);
+    let chat = crate::tools::build_chat_handle_with_persistence(
+        (*persistence).clone(),
+        Some(provider.context_window()),
+    )
+    .map_err(|e| e.to_string())?;
     // Align the session window with the active provider (§5.6-E) so
     // compaction thresholds track the real model, not the 128k default.
     crate::tools::sync_chat_context_window(&chat, provider.context_window()).await;
@@ -374,6 +381,9 @@ pub async fn set_generative_ui_prompt(
         head.push_str("\n\n");
         head.push_str(extra);
     }
+    // Keep orchestration rules last so large generative-UI docs never drown them out.
+    head.push_str("\n\n");
+    head.push_str(crate::prompts::ORCHESTRATION_SYSTEM_BLOCK);
     agent
         .chat_handle()
         .replace_system_head(&head)
@@ -586,10 +596,18 @@ pub async fn send_message(
                 }
             }
         }
-        agent
-            .send_user_message_auto_parts(parts, Arc::new(sink))
-            .await
-            .map_err(|e| e.to_string())?;
+        let sink_arc: Arc<dyn crate::agent_event::AgentEventSink> = Arc::new(sink);
+        // Auto mode: zero-token classifier skips the planner for simple chats
+        // and follow-ups, and auto-enters Swarm (Plan → Parallel Fan-Out →
+        // Synthesize) for multi-part requests.
+        let use_swarm = crate::subagents::should_auto_swarm(&text);
+        tracing::info!(session_id = %session_id, auto_swarm = use_swarm, "dispatching message");
+        let run_res = if use_swarm {
+            agent.send_user_message_swarm_parts(parts, sink_arc).await
+        } else {
+            agent.send_user_message_auto_parts(parts, sink_arc).await
+        };
+        run_res.map_err(|e| e.to_string())?;
         // Post-run memory extraction: fire-and-forget, never blocks the
         // reply. Throttled inside the loop (cooldown + fresh-content gate).
         {
@@ -800,6 +818,11 @@ pub async fn get_session_messages(
                     })
                     .collect::<Vec<_>>()
                     .join("");
+                // Hide internal Swarm synthesis handoff prompts from the visible
+                // transcript (they stay in chat_history.jsonl for LLM context).
+                if text.starts_with("Swarm subagents have finished executing in parallel.") {
+                    continue;
+                }
                 messages.push(serde_json::json!({
                     "id": format!("msg-{i}"),
                     "role": "user",
@@ -2162,6 +2185,26 @@ pub async fn list_skills(
     let ws = global_workspace_dir(&state);
     let skills = crate::skills::discover_skills(&state.app_data_dir, &ws);
     Ok(skills.iter().map(crate::skills::SkillDto::from).collect())
+}
+
+/// List discovered subagent profiles (local `.maverick/agents/*.md`, repo
+/// parent, user home, app data, and built-in defaults) — read-only view for
+/// Settings → Agents.
+#[command(rename_all = "snake_case")]
+pub async fn list_agent_profiles(
+    session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::subagents::AgentProfileDto>, String> {
+    let ws_store = crate::workspaces::WorkspaceStore::new(&state.app_data_dir);
+    let ws = match session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(sid) => ws_store.effective_session_dir(sid),
+        None => Some(global_workspace_dir(&state)),
+    };
+    let profiles = crate::subagents::load_agent_profiles(Some(&state.app_data_dir), ws.as_deref());
+    Ok(profiles
+        .iter()
+        .map(crate::subagents::AgentProfileDto::from)
+        .collect())
 }
 
 /// Install a skill from raw SKILL.md content

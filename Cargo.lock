@@ -7005,6 +7005,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dirs-next",
+ "futures-util",
  "reqwest 0.12.24",
  "schemars 1.0.4",
  "scraper",

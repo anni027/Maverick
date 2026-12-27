@@ -61,7 +61,52 @@ export type AgentEventType =
   | { type: 'Cancelled'; segment: number }
   | { type: 'SpendCapReached'; spent_usd: number; cap_usd: number }
   | { type: 'Error'; message: string }
-  | { type: 'QuestionAsked'; id: string; questions: PendingQuestion[] };
+  | { type: 'QuestionAsked'; id: string; questions: PendingQuestion[] }
+  | { type: 'SubagentStarted'; id: string; agent: string; mode: 'read_only' | 'edit' | string; goal: string; budget_turns: number }
+  | { type: 'SubagentProgress'; id: string; turn: number; kind: 'thinking' | 'tool_start' | 'tool_done' | string; label: string; detail: string }
+  | { type: 'SubagentCompleted'; id: string; agent: string; summary: string; turns_used: number; cost_usd: number; total_tokens: number; duration_ms: number }
+  | { type: 'SubagentFailed'; id: string; agent: string; error: string; turns_used: number; cost_usd: number; duration_ms: number };
+
+/** Read-only DTO returned by `list_agent_profiles` (Settings → Agents). */
+export interface AgentProfileDto {
+  name: string;
+  description: string;
+  mode: 'read_only' | 'edit' | string;
+  tools: string[];
+  disallowed_tools: string[];
+  model?: string | null;
+  reasoning_effort?: string | null;
+  max_turns: number;
+  scope: 'local' | 'repo' | 'user' | 'builtin' | string;
+  path?: string | null;
+}
+
+/** One line of progress emitted by a running child subagent. */
+export interface SubagentProgressEntry {
+  turn: number;
+  kind: 'thinking' | 'tool_start' | 'tool_done' | string;
+  label: string;
+  detail: string;
+  at: number;
+}
+
+/** Live or completed state for a single delegated subagent card. */
+export interface SubagentRunState {
+  id: string;
+  agent: string;
+  mode: string;
+  goal: string;
+  budgetTurns: number;
+  status: 'running' | 'done' | 'failed';
+  startedAt: number;
+  turnsUsed: number;
+  costUsd?: number;
+  totalTokens?: number;
+  durationMs?: number;
+  summary?: string;
+  error?: string;
+  logs: SubagentProgressEntry[];
+}
 
 /** One selectable answer to an `ask_user` clarifying question. */
 export interface QuestionOption {

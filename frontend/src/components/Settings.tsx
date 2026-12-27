@@ -2,7 +2,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
-import type { InteractionConfig, MemoryConfig, MemoryScope, MemoryStats, ModelPreset, EmailStatus, ComputerStatus } from '../types';
+import type { AgentProfileDto, InteractionConfig, MemoryConfig, MemoryScope, MemoryStats, ModelPreset, EmailStatus, ComputerStatus } from '../types';
 import { DEFAULT_INTERACTION_CONFIG, DEFAULT_MEMORY_CONFIG, DEFAULT_EMAIL_STATUS } from '../types';
 import RunStatusBar, { type RunStatusData, fmtTokens, fmtUsd } from './RunStatusBar';
 
@@ -108,8 +108,10 @@ export default function Settings({ isOpen, onClose, sessionId, providers, curren
   const [defaultWs, setDefaultWs] = useState<string|null>(null);
   const [wsDraft, setWsDraft] = useState('');
   const [defaultProvider, setDefaultProvider] = useState('');
-  const [activeTab, setActiveTab] = useState<'providers'|'computer'|'mcp'|'skills'|'ui'|'context'|'memory'|'email'|'status'>('providers');
+  const [activeTab, setActiveTab] = useState<'providers'|'computer'|'mcp'|'skills'|'agents'|'ui'|'context'|'memory'|'email'|'status'>('providers');
   const [skills, setSkills] = useState<Array<{name:string, description:string, path:string, scope:string, display_name?: string, enabled:boolean}>>([]);
+  const [agentProfiles, setAgentProfiles] = useState<AgentProfileDto[]>([]);
+  const [agentSearch, setAgentSearch] = useState('');
   const [newSkill, setNewSkill] = useState({ name:'', content:'' });
   const [hubFetch, setHubFetch] = useState({ owner:'', name:'', version:'', url:'https://agentskills.io' });
   const [skillSearch, setSkillSearch] = useState('');
@@ -172,11 +174,17 @@ export default function Settings({ isOpen, onClose, sessionId, providers, curren
     document.body.style.cursor = 'nwse-resize';
   };
 
-  useEffect(()=>{ if(isOpen) { loadConfig(); loadSkills(); loadMcpStatus(); loadMarketplace(); loadMpSources(); loadMemoryStats(); loadDefaultWs(); loadComputer(); } },[isOpen]);
+  useEffect(()=>{ if(isOpen) { loadConfig(); loadSkills(); loadAgentProfiles(); loadMcpStatus(); loadMarketplace(); loadMpSources(); loadMemoryStats(); loadDefaultWs(); loadComputer(); } },[isOpen]);
   // Reload the editor whenever the file scope flips.
   useEffect(()=>{ if(isOpen) loadMemoryText(memScope); },[isOpen, memScope]);
   // Browse the selected marketplace source (first browse auto-fetches).
   useEffect(()=>{ if(isOpen && mpSourceId) loadMpSkills(false); },[mpSourceId]);
+  const loadAgentProfiles = async () => {
+    try {
+      const list = await invoke<AgentProfileDto[]>('list_agent_profiles', { session_id: sessionId || null });
+      setAgentProfiles(list);
+    } catch(e){ console.error('list_agent_profiles failed', e); }
+  };
   const loadSkills = async () => {
     try {
       const list = await invoke<Array<{name:string, description:string, path:string, scope:string, display_name?:string, enabled:boolean}>>('list_skills');
@@ -605,8 +613,8 @@ export default function Settings({ isOpen, onClose, sessionId, providers, curren
 
   return (
     <div style={{position:'fixed', inset:0, background:'rgba(0, 0, 0, 0.40)', backdropFilter:'blur(10px)', display:'flex', alignItems:'center', justifyContent:'center', zIndex:100, padding:'16px'}}>
-      <div ref={panelRef} onClick={e=>e.stopPropagation()} style={{width: panelSize ? `${panelSize.w}px` : '100%', maxWidth:'min(960px, calc(100vw - 32px))', minWidth:'340px', height: panelSize ? `${panelSize.h}px` : undefined, maxHeight:'calc(100vh - 32px)', minHeight:'360px', position:'relative', display:'flex', flexDirection:'column', background:'var(--surface)', border:'1px solid var(--line)', borderRadius:'28px', overflow:'hidden', boxShadow:'0 40px 80px -40px rgba(0,0,0,0.40), inset 0 1px 0 rgba(255,255,255,0.5)'}}>
-        <div style={{padding:'18px 22px', borderBottom:'1px solid var(--line)', display:'flex', justifyContent:'space-between', alignItems:'center', background:'var(--panel-2)'}}>
+      <div ref={panelRef} onClick={e=>e.stopPropagation()} style={{width: panelSize ? `${panelSize.w}px` : '100%', maxWidth:'min(960px, calc(100vw - 32px))', minWidth:'340px', height: panelSize ? `${panelSize.h}px` : 'min(760px, calc(100vh - 32px))', maxHeight:'calc(100vh - 32px)', minHeight:'360px', position:'relative', display:'flex', flexDirection:'column', background:'var(--surface)', border:'1px solid var(--line)', borderRadius:'28px', overflow:'hidden', boxShadow:'0 40px 80px -40px rgba(0,0,0,0.40), inset 0 1px 0 rgba(255,255,255,0.5)'}}>
+        <div style={{flexShrink:0, padding:'18px 22px', borderBottom:'1px solid var(--line)', display:'flex', justifyContent:'space-between', alignItems:'center', background:'var(--panel-2)'}}>
           <div>
             <div style={{fontWeight:650, fontSize:'15px', letterSpacing:'-0.01em'}}>Settings</div>
             <div className="mono" style={{fontSize:'11px', color:'var(--muted)'}}>Manage providers, tools and interface</div>
@@ -616,16 +624,16 @@ export default function Settings({ isOpen, onClose, sessionId, providers, curren
           </button>
         </div>
 
-        <div style={{display:'flex', borderBottom:'1px solid var(--line)', padding:'0 12px', gap:'6px', overflowX:'auto', background:'var(--panel-2)'}}>
-          {(['providers','computer','mcp','skills','ui','context','memory','email','status'] as const).map(tab=>(
+        <div style={{flexShrink:0, display:'flex', alignItems:'center', borderBottom:'1px solid var(--line)', padding:'8px 12px', gap:'6px', overflowX:'auto', overflowY:'hidden', background:'var(--panel-2)'}}>
+          {(['providers','computer','mcp','skills','agents','ui','context','memory','email','status'] as const).map(tab=>(
             <button key={tab} onClick={()=>setActiveTab(tab)} style={{
-              flex:1, padding:'8px', borderRadius:'999px', border:'none', whiteSpace:'nowrap',
+              flex:'0 0 auto', padding:'7px 14px', borderRadius:'999px', border:'none', whiteSpace:'nowrap',
               background: activeTab===tab ? 'var(--accent-gradient)' : 'transparent',
               color: activeTab===tab ? 'var(--accent-on)' : 'var(--muted)',
-              fontSize:'12px', margin:'8px 0', fontWeight: activeTab===tab ? 600 : 500,
+              fontSize:'12px', lineHeight:1.2, fontWeight: activeTab===tab ? 600 : 500, cursor:'pointer',
               boxShadow: activeTab===tab ? '0 8px 18px -14px rgba(0,0,0,0.25)' : 'none',
             }}>
-              {tab === 'providers' ? 'Providers' : tab === 'computer' ? 'Computer' : tab === 'mcp' ? 'MCP' : tab === 'skills' ? 'Skills' : tab === 'context' ? 'Context' : tab === 'memory' ? 'Memory' : tab === 'email' ? 'Email' : tab === 'ui' ? 'Interface' : 'Status'}
+              {tab === 'providers' ? 'Providers' : tab === 'computer' ? 'Computer' : tab === 'mcp' ? 'MCP' : tab === 'skills' ? 'Skills' : tab === 'agents' ? 'Agents' : tab === 'context' ? 'Context' : tab === 'memory' ? 'Memory' : tab === 'email' ? 'Email' : tab === 'ui' ? 'Interface' : 'Status'}
             </button>
           ))}
         </div>
@@ -922,6 +930,43 @@ export default function Settings({ isOpen, onClose, sessionId, providers, curren
                       ))}
                     </div>
                   </div>
+                </div>
+              )}
+
+              {activeTab==='agents' && (
+                <div style={{display:'flex', flexDirection:'column', gap:'16px'}}>
+                  <div style={{display:'flex', alignItems:'center', gap:'8px'}}>
+                    <input placeholder="Filter agents • name or description" value={agentSearch} onChange={e=> setAgentSearch(e.target.value)} style={{flex:1}} />
+                    <button className="btn-ghost" onClick={loadAgentProfiles} style={{borderRadius:'999px', fontSize:'11px', padding:'6px 10px'}}>Refresh</button>
+                    <span className="mono" style={{fontSize:'11px', color:'var(--muted)', border:'1px solid var(--line)', padding:'4px 8px', borderRadius:999}}>{agentProfiles.length} profiles</span>
+                  </div>
+                  <div className="mono" style={{fontSize:'11px', color:'var(--muted)', lineHeight:1.5}}>
+                    Read-only view. Add or override profiles by placing markdown files with YAML frontmatter in <span style={{color:'var(--text)'}}>.maverick/agents/*.md</span> (workspace, repo parent, or <span style={{color:'var(--text)'}}>~/.maverick/agents/</span>).
+                  </div>
+                  {agentProfiles.length===0 ? (
+                    <div className="mono" style={{textAlign:'center', padding:'20px', color:'var(--muted)', fontSize:'12px'}}>No agent profiles found</div>
+                  ) : (
+                    <div style={{display:'flex', flexDirection:'column', gap:'8px', maxHeight:'380px', overflowY:'auto'}}>
+                      {agentProfiles.filter(a=> !agentSearch.trim() || a.name.toLowerCase().includes(agentSearch.toLowerCase()) || a.description.toLowerCase().includes(agentSearch.toLowerCase())).map(a=>(
+                        <div key={`${a.scope}-${a.name}`} style={{padding:'12px', border:'1px solid var(--line)', borderRadius:'12px', background:'var(--bg)', display:'flex', flexDirection:'column', gap:'6px'}}>
+                          <div style={{display:'flex', gap:'8px', alignItems:'center', flexWrap:'wrap'}}>
+                            <span style={{fontWeight:600, fontSize:'13px'}}>{a.name}</span>
+                            <span className="badge mono">{a.scope}</span>
+                            <span className="mono" style={{fontSize:'10px', color:'var(--muted)', border:'1px solid var(--line)', padding:'1px 6px', borderRadius:999}}>{a.mode === 'read_only' ? 'read-only' : 'edit'}</span>
+                            <span className="mono" style={{fontSize:'10px', color:'var(--faint)', marginLeft:'auto'}}>max {a.max_turns} turns</span>
+                          </div>
+                          <div className="mono" style={{fontSize:'11px', color:'var(--muted)', lineHeight:1.5}}>{a.description || 'No description'}</div>
+                          <div className="mono" style={{fontSize:'10.5px', color:'var(--faint)', lineHeight:1.4}}>
+                            tools: {a.tools.length > 0 ? a.tools.join(', ') : (a.mode === 'read_only' ? 'all read-only' : 'all session tools')}
+                            {a.disallowed_tools.length > 0 ? ` • denied: ${a.disallowed_tools.join(', ')}` : ''}
+                            {a.model ? ` • model: ${a.model}` : ''}
+                            {a.reasoning_effort ? ` • effort: ${a.reasoning_effort}` : ''}
+                          </div>
+                          {a.path && <div className="mono" style={{fontSize:'10px', color:'var(--faint)', wordBreak:'break-all'}}>{a.path}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 

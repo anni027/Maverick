@@ -105,12 +105,13 @@ export default function ModelPresetBadge({
             left: 0,
             minWidth: 240,
             maxWidth: 320,
-            background: 'var(--panel)',
+            background: 'var(--surface)',
             border: '1px solid var(--line)',
             borderRadius: '12px',
             padding: '6px',
             zIndex: 60,
-            backdropFilter: 'blur(16px)',
+            boxShadow: '0 20px 44px -20px rgba(0, 0, 0, 0.35)',
+            backdropFilter: 'blur(20px) saturate(1.15)',
           }}
         >
           {presets.length > 0 && (

@@ -271,7 +271,7 @@ export default function SessionSidebar({
             transition: 'all .12s ease',
             fontFamily: 'inherit',
             textAlign: 'left',
-            // Reserve room for the hover-only rename/delete actions overlay.
+            // Reserve room for the right-aligned timestamp / hover actions.
             paddingRight: '58px',
           }}
           title={`Double-click to rename title\nID: ${id}`}
@@ -291,6 +291,25 @@ export default function SessionSidebar({
             {titles?.[id] || id}
           </span>
         </button>
+        {/^session-(\d+)$/.test(id) && (
+          <span
+            className="session-time mono"
+            style={{
+              position: 'absolute',
+              right: '10px',
+              top: '50%',
+              transform: 'translateY(-50%)',
+              fontSize: '10px',
+              color: 'var(--faint)',
+              pointerEvents: 'none',
+            }}
+          >
+            {new Date(Number(id.slice('session-'.length))).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            })}
+          </span>
+        )}
 
         <div
           className="session-actions"
@@ -484,6 +503,9 @@ export default function SessionSidebar({
 
       <style>{`
         .session-row-wrap .session-actions { opacity: 0; transition: opacity 0.12s ease-in-out; }
+        .session-row-wrap .session-time { opacity: 1; transition: opacity 0.12s ease-in-out; }
+        .session-row-wrap:hover .session-time,
+        .session-row-wrap:focus-within .session-time { opacity: 0; }
         .session-row-wrap:hover .session-actions,
         .session-row-wrap:focus-within .session-actions { opacity: 1; }
         .session-row:hover { background: var(--control-hover) !important; }

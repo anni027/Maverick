@@ -42,6 +42,8 @@ maverick/
   `xai-grok-tools-api` crate uses `protoc` at build time. On Windows, the bundled
   `bin/protoc.exe` works; on Linux/macOS the DotSlash wrapper in `grok-build/bin` is used.
 - **Node 24** for the frontend (Phase 6).
+- **`ripgrep` (`rg`)** on `PATH` (required at runtime by the `grep` tool; on Windows: `winget install BurntSushi.ripgrep.MSVC`).
+- **Windows only:** Visual Studio Build Tools with MSVC **and** a Windows 10/11 SDK (e.g. `10.0.26100`).
 
 ## Build & run (headless demo)
 
