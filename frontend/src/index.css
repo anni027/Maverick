@@ -283,6 +283,8 @@
   }
 
   .mv-header-card {
+    position: relative;
+    z-index: 30;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -342,6 +344,235 @@
     box-shadow: 0 24px 48px -32px rgba(0, 0, 0, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
 
+  .mv-right-dock {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 240px;
+    max-width: 60vw;
+    gap: 10px;
+    flex-shrink: 0;
+    transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .mv-right-dock { transition: none; }
+  }
+
+  .mv-preview-card {
+    display: flex;
+    flex-direction: column;
+    background: var(--surface);
+    border: 1px solid rgba(255, 255, 255, 0.55);
+    border-radius: var(--radius-xl);
+    -webkit-backdrop-filter: blur(24px) saturate(1.15);
+    backdrop-filter: blur(24px) saturate(1.15);
+    box-shadow: 0 24px 48px -32px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+    overflow: hidden;
+  }
+  .dark .mv-preview-card {
+    border-color: rgba(255, 255, 255, 0.12);
+    box-shadow: 0 24px 48px -32px rgba(0, 0, 0, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  .mv-preview-card--collapsed {
+    flex: 0 0 auto;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    height: 44px;
+    padding: 0 14px 0 16px;
+    cursor: pointer;
+    text-align: left;
+    font: inherit;
+    color: var(--text);
+  }
+  .mv-preview-card--collapsed:disabled {
+    cursor: default;
+  }
+  .mv-preview-card--collapsed:not(:disabled):hover {
+    background: var(--panel-2);
+  }
+  .mv-preview-card--expanded {
+    position: relative;
+  }
+
+  .mv-dock-resize-x {
+    position: absolute;
+    left: -9px;
+    top: 12px;
+    bottom: 12px;
+    width: 10px;
+    cursor: ew-resize;
+    z-index: 10;
+    touch-action: none;
+  }
+  .mv-dock-resize-y {
+    height: 8px;
+    margin: -5px 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: ns-resize;
+    flex-shrink: 0;
+    touch-action: none;
+    z-index: 4;
+  }
+  .mv-dock-resize-y__grip {
+    width: 36px;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--line);
+    transition: background 0.15s ease;
+  }
+  .mv-dock-resize-y:hover .mv-dock-resize-y__grip {
+    background: var(--muted);
+  }
+
+  /* Chrome-style Preview file tabs */
+  .mv-chrome-tabbar {
+    display: flex;
+    align-items: flex-end;
+    gap: 6px;
+    padding: 8px 0 0 8px;
+    background: var(--panel-2);
+    border-bottom: 1px solid var(--line);
+    min-height: 40px;
+  }
+  .mv-chrome-tabstrip {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+  .mv-chrome-tabstrip::-webkit-scrollbar {
+    display: none;
+  }
+  .mv-chrome-tab {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 72px;
+    max-width: 170px;
+    height: 31px;
+    padding: 0 8px 0 10px;
+    border-radius: 10px 10px 0 0;
+    border: 1px solid transparent;
+    border-bottom: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    flex: 0 1 auto;
+    user-select: none;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .mv-chrome-tab:hover:not(.is-active) {
+    background: var(--control-hover);
+    color: var(--text);
+  }
+  .mv-chrome-tab.is-active {
+    background: var(--surface);
+    color: var(--text);
+    border-color: var(--line);
+    margin-bottom: -1px;
+    padding-bottom: 1px;
+    z-index: 1;
+  }
+  .mv-chrome-tab__ext {
+    font-size: 9px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--faint);
+    flex-shrink: 0;
+  }
+  .mv-chrome-tab.is-active .mv-chrome-tab__ext {
+    color: var(--muted);
+  }
+  .mv-chrome-tab__label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mv-chrome-tab__close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--faint);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .mv-chrome-tab__close:hover {
+    background: var(--control-hover);
+    color: var(--text);
+  }
+
+  /* Collapsed intermediate tool calls / narration pill between prompt & final answer */
+  .mv-activity-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+  .mv-activity-toggle:hover {
+    background: var(--control-hover);
+    color: var(--text);
+  }
+  .mv-activity-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--text);
+    animation: mv-pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes mv-pulse {
+    0%, 100% { opacity: 0.35; }
+    50% { opacity: 1; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .mv-activity-dot { animation: none; opacity: 0.8; }
+  }
+  .mv-activity-body {
+    margin-top: 6px;
+    padding: 6px 0 6px 12px;
+    border-left: 1.5px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .mv-activity-note {
+    padding: 5px 10px;
+    border-radius: 10px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    margin: 3px 0;
+  }
+
   .mv-workspace-card {
     width: 300px;
     min-width: 240px;
@@ -356,6 +587,13 @@
     box-shadow: 0 24px 48px -32px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.7);
     overflow: hidden;
     flex-shrink: 0;
+  }
+  .mv-workspace-card--docked {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    flex: 1;
+    min-height: 110px;
   }
   .dark .mv-workspace-card {
     border-color: rgba(255, 255, 255, 0.12);

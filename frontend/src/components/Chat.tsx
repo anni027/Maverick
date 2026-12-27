@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
-import { Message, AgentEventType, Artifact, PendingBatch, UiConfig, ProviderInfo, ReasoningProfile, ModelPreset } from '../types';
+import { Message, AgentEventType, Artifact, PendingBatch, SubagentRunState, UiConfig, ProviderInfo, ReasoningProfile, ModelPreset } from '../types';
 import { artifactLanguageForPath } from '../types';
 import { type RunStatusData } from './RunStatusBar';
 import ApertureLogo from './ApertureLogo';
@@ -10,8 +10,8 @@ import { ChevronIcon, CopyIcon, CheckIcon } from './icons';
 import MarkdownRenderer from './MarkdownRenderer';
 import ComposerPlusMenu, { Attachment, fmtBytes } from './ComposerPlusMenu';
 import PromptBar, { PromptBarModel } from './PromptBar';
-import ArtifactDrawer from './ArtifactDrawer';
 import QuestionCard from './QuestionCard';
+import SubagentGroup from './SubagentCard';
 import ThoughtLine from './ThoughtLine';
 import CallChip, { CallChipIcon } from './CallChip';
 import { OpenUiBlock, splitOpenUiSegments, MarkdownProseBlock, type ActionEvent as OpenUiActionEvent } from '../openui/library';
@@ -192,9 +192,16 @@ interface ChatProps {
   onRunStatus?: (status: RunStatusData | null, summary: string | null) => void;
   /** Fired right after a message is submitted (App refreshes session titles). */
   onMessageSent?: (sessionId: string) => void;
+  /** Controlled artifact preview state, shared with the right-hand RightDock. */
+  artifacts: Artifact[];
+  setArtifacts: React.Dispatch<React.SetStateAction<Artifact[]>>;
+  activeArtifactId: string | null;
+  setActiveArtifactId: React.Dispatch<React.SetStateAction<string | null>>;
+  artifactOpen: boolean;
+  setArtifactOpen: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
-export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvider, onProviderChange, presets = [], onApplyPreset, onSavePresetRequest, onEffortChange, presetEffort, onRunStatus, onMessageSent }: ChatProps) {
+export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvider, onProviderChange, presets = [], onApplyPreset, onSavePresetRequest, onEffortChange, presetEffort, onRunStatus, onMessageSent, artifacts, setArtifacts, activeArtifactId: _activeArtifactId, setActiveArtifactId, artifactOpen, setArtifactOpen }: ChatProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -213,6 +220,9 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   // closure-captured state stays frozen at its mount-time value.
   const isLoadingRef = useRef(false);
   isLoadingRef.current = isLoading;
+  const messagesLengthRef = useRef(0);
+  messagesLengthRef.current = messages.length;
+  const prevSessionIdRef = useRef('');
   const uiRef = useRef(ui);
   uiRef.current = ui;
   const [showMcpDialog, setShowMcpDialog] = useState(false);
@@ -324,6 +334,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   // arrive per token batch; mirroring each one re-renders the whole app).
   const lastStatusPushRef = useRef(0);
   const toolStartRef = useRef<{ name: string; at: number; args?: string }[]>([]);
+  const subagentToolArgsRef = useRef<Map<string, string>>(new Map());
   const runIdRef = useRef(0);
 
   // Session that owns the in-flight run. Run UI (working spinner, banner,
@@ -360,14 +371,10 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   };
   // Artifact viewer drawer (Claude-style): chat code blocks + workspace
   // files the agent wrote. Cleared on session switch.
-  const [artifacts, setArtifacts] = useState<Artifact[]>([]);
-  const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
-  const [artifactOpen, setArtifactOpen] = useState(false);
+  // Artifact preview state is owned by App.tsx so the right-hand RightDock
+  // can stack Preview directly above Workspace without covering the chat.
   const artifactsRef = useRef<Artifact[]>([]);
   artifactsRef.current = artifacts;
-  // Live drawer width, reported by ArtifactDrawer: the chat column narrows to
-  // clear it instead of continuing underneath.
-  const [drawerWidth, setDrawerWidth] = useState(560);
   const artifactOpenRef = useRef(false);
   artifactOpenRef.current = artifactOpen;
   /** Set at run start when a run may auto-open the viewer exactly once. */
@@ -375,11 +382,26 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   // Stable callbacks so memoized bubbles below don't re-render on every
   // parent render: both use functional setState, no live values needed.
   const openArtifact = useCallback((a: { title: string; language: string; code: string; note?: string; path?: string; url?: string }) => {
+    const norm = (s: string) => s.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    const incomingPath = a.path ? norm(a.path) : '';
+    const existing = incomingPath
+      ? artifactsRef.current.find(x => x.path && norm(x.path) === incomingPath)
+      : undefined;
+    if (existing) {
+      setArtifacts(prev => prev.map(x =>
+        x.id === existing.id
+          ? { ...x, code: a.code, note: a.note, url: a.url ?? x.url, rev: (x.rev ?? 0) + 1 }
+          : x,
+      ));
+      setActiveArtifactId(existing.id);
+      setArtifactOpen(true);
+      return;
+    }
     const id = `art-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     setArtifacts(prev => [...prev.slice(-19), { ...a, id }]);
     setActiveArtifactId(id);
     setArtifactOpen(true);
-  }, []);
+  }, [setArtifacts, setActiveArtifactId, setArtifactOpen]);
   const openFileArtifact = useCallback(async (path: string) => {
     try {
       const r = await invoke<{ path: string; content: string; size: number; truncated: boolean }>('preview_workspace_file', { path, session_id: sessionId });
@@ -411,6 +433,8 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   // for it so an open preview never goes stale. Failures keep the old copy
   // (file deleted/moved mid-run).
   const refreshFileArtifacts = async (path: string) => {
+    // Let the Workspace file list pick up newly created/modified files live.
+    window.dispatchEvent(new CustomEvent('maverick:workspace-refresh'));
     const norm = (s: string) => s.trim().replace(/\\/g, '/').replace(/^\.\//, '');
     // The agent may echo the same file as `index.html` on one call and an
     // absolute path on the next (per-call cwd, absolute writes). Match on a
@@ -456,15 +480,34 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   // drawer is already open — an open drawer is served by the refresh above.
   const maybeAutoOpenArtifact = useCallback((path: string) => {
     if (ui.auto_preview === false) return;
-    if (!autoOpenPendingRef.current) return;
     if (!artifactLanguageForPath(path)) return;
+    // Allow an `.html`/`.htm` preview to take over if a `.md` file happened to
+    // finish first in a parallel Swarm run.
+    const isHtml = /\.(html?|htm)$/i.test(path);
+    if (!autoOpenPendingRef.current && !isHtml) return;
     autoOpenPendingRef.current = false;
     void openFileArtifact(path);
   }, [ui.auto_preview, openFileArtifact]);
+
+  // Allow clicking any previewable file in the right-hand WorkspacePanel to
+  // open it directly in the Artifact preview drawer.
+  useEffect(() => {
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ path?: string }>).detail;
+      if (detail?.path) void openFileArtifact(detail.path);
+    };
+    window.addEventListener('maverick:preview-file', handler);
+    return () => window.removeEventListener('maverick:preview-file', handler);
+  }, [openFileArtifact]);
   // Clarifying-question batches waiting on the user (`ask_user` tool).
   // Source of truth is the loop: re-sync on session switch so a run left
   // waiting in another session shows its card when you return.
   const [pendingQuestions, setPendingQuestions] = useState<PendingBatch[]>([]);
+  // Active & completed Subagents v2 runs for the visible session, keyed by `event.id`.
+  const [subagentRuns, setSubagentRuns] = useState<SubagentRunState[]>([]);
+  useEffect(() => {
+    setSubagentRuns([]);
+  }, [sessionId]);
   const [answeringIds, setAnsweringIds] = useState<Record<string, boolean>>({});
   useEffect(() => {
     invoke<PendingBatch[]>('get_pending_questions', { session_id: sessionId })
@@ -673,6 +716,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
     setRunSummary(summary);
     // A finished run can never be waiting on the user — drop stale cards.
     setPendingQuestions([]);
+    setSubagentRuns([]);
     // Only the visible session that owns the run may clear the spinner —
     // a run finishing for another session must not blank its status bar.
     if (runSessionIdRef.current === sessionId) setIsLoading(false);
@@ -694,50 +738,92 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   // the visible session changed) must not overwrite the transcript.
   const loadSeqRef = useRef(0);
 
-  const loadSessionMessages = async (targetSessionId: string) => {
+  const loadSessionMessages = useCallback(async (targetSessionId: string) => {
+    if (!targetSessionId) return;
     const seq = ++loadSeqRef.current;
-    try {
-      const raw = await invoke<any[]>('get_session_messages', { session_id: targetSessionId });
+    const backoffs = [0, 250, 600, 1200];
+    for (let attempt = 0; attempt < backoffs.length; attempt++) {
+      if (backoffs[attempt] > 0) {
+        await new Promise(r => setTimeout(r, backoffs[attempt]));
+      }
       if (seq !== loadSeqRef.current) return;
-      const mapped: Message[] = (raw || []).map(m => ({
-        ...m,
-        timestamp: m.timestamp ? new Date(m.timestamp) : new Date(),
-      }));
-      setMessages(prev => {
-        const streamingMsg = prev.find(m => m.isStreaming);
-        const thinkingMap = new Map<string, any>();
-        prev.forEach(m => {
-          if (m.thinking) thinkingMap.set(m.id, m.thinking);
-        });
-        const next = mapped.map(m => {
-          if (streamingMsg && m.id === streamingMsg.id) {
-            return streamingMsg;
+      try {
+        const raw = await invoke<any[]>('get_session_messages', { session_id: targetSessionId });
+        if (seq !== loadSeqRef.current) return;
+        const mapped: Message[] = (raw || []).map(m => ({
+          ...m,
+          timestamp: m.timestamp ? new Date(m.timestamp) : new Date(),
+        }));
+        setMessages(prev => {
+          const streamingMsg = prev.find(m => m.isStreaming);
+          const thinkingMap = new Map<string, any>();
+          prev.forEach(m => {
+            if (m.thinking) thinkingMap.set(m.id, m.thinking);
+          });
+          const next = mapped.map(m => {
+            if (streamingMsg && m.id === streamingMsg.id) {
+              return streamingMsg;
+            }
+            if (thinkingMap.has(m.id)) {
+              return { ...m, thinking: thinkingMap.get(m.id) };
+            }
+            return m;
+          });
+          if (streamingMsg && !next.some(m => m.id === streamingMsg.id)) {
+            next.push(streamingMsg);
           }
-          if (thinkingMap.has(m.id)) {
-            return { ...m, thinking: thinkingMap.get(m.id) };
-          }
-          return m;
+          return next;
         });
-        if (streamingMsg && !next.some(m => m.id === streamingMsg.id)) {
-          next.push(streamingMsg);
+        requestAnimationFrame(() => scrollerRef.current?.scrollTo({ top: scrollerRef.current.scrollHeight, behavior: 'auto' }));
+        return;
+      } catch (e) {
+        if (attempt === backoffs.length - 1) {
+          console.warn('Failed to load session messages after retries', e);
         }
-        return next;
-      });
-      requestAnimationFrame(() => scrollerRef.current?.scrollTo({ top: scrollerRef.current.scrollHeight, behavior: 'auto' }));
-    } catch (e) {
-      console.warn('Failed to load session messages', e);
+      }
     }
-  };
+  }, []);
+
+  // Recover automatically after laptop sleep/wake or transient IPC drops,
+  // and allow clicking the already-selected session to force a reload.
+  useEffect(() => {
+    const maybeRecover = () => {
+      if (document.visibilityState === 'hidden') return;
+      const sid = sessionIdRef.current;
+      if (!sid || isLoadingRef.current || messagesLengthRef.current > 0) return;
+      void loadSessionMessages(sid);
+    };
+    const onReloadSession = (ev: Event) => {
+      const target = (ev as CustomEvent<{ sessionId?: string }>).detail?.sessionId ?? sessionIdRef.current;
+      if (target && target === sessionIdRef.current) {
+        void loadSessionMessages(target);
+      }
+    };
+    document.addEventListener('visibilitychange', maybeRecover);
+    window.addEventListener('focus', maybeRecover);
+    window.addEventListener('pageshow', maybeRecover);
+    window.addEventListener('maverick:reload-session', onReloadSession);
+    return () => {
+      document.removeEventListener('visibilitychange', maybeRecover);
+      window.removeEventListener('focus', maybeRecover);
+      window.removeEventListener('pageshow', maybeRecover);
+      window.removeEventListener('maverick:reload-session', onReloadSession);
+    };
+  }, [loadSessionMessages]);
 
   useEffect(() => {
-    // Drop the previous session's transcript immediately — the fetch below is
-    // async, and showing session B's messages in session A is a data leak.
-    setMessages([]);
-    loadSessionMessages(sessionId);
-    // Artifacts belong to the visible session — never carry them across.
-    setArtifacts([]);
-    setActiveArtifactId(null);
-    setArtifactOpen(false);
+    // Drop the previous session's transcript immediately when switching to a
+    // different session — the fetch below is async, and showing session B's
+    // messages in session A is a data leak.
+    if (prevSessionIdRef.current !== sessionId) {
+      prevSessionIdRef.current = sessionId;
+      setMessages([]);
+      // Artifacts belong to the visible session — never carry them across.
+      setArtifacts([]);
+      setActiveArtifactId(null);
+      setArtifactOpen(false);
+    }
+    void loadSessionMessages(sessionId);
 
     let disposed = false;
     let unlisten: UnlistenFn | null = null;
@@ -989,6 +1075,136 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
         }
         touchStatus({});
         break;
+      case 'SubagentStarted':
+        setSubagentRuns(prev => {
+          if (prev.some(r => r.id === event.id)) return prev;
+          return [
+            ...prev,
+            {
+              id: event.id,
+              agent: event.agent,
+              mode: event.mode,
+              goal: event.goal,
+              budgetTurns: event.budget_turns,
+              status: 'running',
+              startedAt: Date.now(),
+              turnsUsed: 0,
+              logs: [],
+            },
+          ];
+        });
+        touchStatus({ lastTool: `subagent:${event.agent}` });
+        break;
+      case 'SubagentProgress':
+        setSubagentRuns(prev =>
+          prev.map(r => {
+            if (r.id !== event.id) return r;
+            const prevLast = r.logs[r.logs.length - 1];
+            let nextLogs;
+            // Coalesce streamed reasoning deltas for the same turn into one
+            // readable line instead of spamming a new row per word chunk.
+            if (
+              event.kind === 'thinking' &&
+              prevLast &&
+              prevLast.kind === 'thinking' &&
+              prevLast.turn === event.turn
+            ) {
+              const sep =
+                event.detail.startsWith('provider returned ') ||
+                event.detail.startsWith('executing tool ') ||
+                prevLast.detail.endsWith('item(s)')
+                  ? '\n'
+                  : '';
+              const merged = `${prevLast.detail}${sep}${event.detail}`;
+              const clipped = merged.length > 600 ? `…${merged.slice(-600)}` : merged;
+              nextLogs = [
+                ...r.logs.slice(0, -1),
+                { ...prevLast, detail: clipped, at: Date.now() },
+              ];
+            } else {
+              nextLogs = [
+                ...r.logs.slice(-29),
+                {
+                  turn: event.turn,
+                  kind: event.kind,
+                  label: event.label,
+                  detail: event.detail,
+                  at: Date.now(),
+                },
+              ];
+            }
+            return {
+              ...r,
+              turnsUsed: Math.max(r.turnsUsed, event.turn),
+              logs: nextLogs,
+            };
+          }),
+        );
+        if (event.kind === 'tool_start' && WRITE_TOOL_NAMES.includes(event.label)) {
+          subagentToolArgsRef.current.set(`${event.id}:${event.label}`, event.detail);
+        }
+        if (event.kind === 'tool_done' && WRITE_TOOL_NAMES.includes(event.label) && writeSucceeded(event.detail)) {
+          const key = `${event.id}:${event.label}`;
+          const rawArgs = subagentToolArgsRef.current.get(key);
+          subagentToolArgsRef.current.delete(key);
+          let p: string | null = null;
+          if (rawArgs) {
+            try {
+              const a = JSON.parse(rawArgs);
+              const cand = a.path ?? a.file_path ?? a.target_file ?? a.filename;
+              if (typeof cand === 'string' && cand.trim()) p = cand.trim();
+            } catch {
+              // SubagentProgress truncates `detail` at 400 bytes, so JSON.parse
+              // fails on file-write calls — extract the path field by regex.
+              const m = rawArgs.match(/"(?:path|file_path|target_file|filename)"\s*:\s*"([^"]+)"/);
+              if (m) p = m[1].replace(/\\\\/g, '\\').trim();
+            }
+          }
+          if (!p) {
+            const m = event.detail.match(/Successfully wrote \d+ bytes to (.+?)\s*$/);
+            if (m) p = m[1].trim();
+          }
+          if (p) {
+            refreshFileArtifacts(p);
+            maybeAutoOpenArtifact(p);
+          }
+        }
+        break;
+      case 'SubagentCompleted':
+        setSubagentRuns(prev =>
+          prev.map(r =>
+            r.id === event.id
+              ? {
+                  ...r,
+                  status: 'done',
+                  summary: event.summary,
+                  turnsUsed: event.turns_used,
+                  costUsd: event.cost_usd,
+                  totalTokens: event.total_tokens,
+                  durationMs: event.duration_ms,
+                }
+              : r,
+          ),
+        );
+        touchStatus({ lastTool: `subagent:${event.agent}` });
+        break;
+      case 'SubagentFailed':
+        setSubagentRuns(prev =>
+          prev.map(r =>
+            r.id === event.id
+              ? {
+                  ...r,
+                  status: 'failed',
+                  error: event.error,
+                  turnsUsed: event.turns_used,
+                  costUsd: event.cost_usd,
+                  durationMs: event.duration_ms,
+                }
+              : r,
+          ),
+        );
+        touchStatus({ lastTool: `subagent:${event.agent}` });
+        break;
       case 'BudgetWarning':
         setRunBanner({ kind: 'warn', text: `Budget nearly exhausted — ${event.remaining} tool turn${event.remaining === 1 ? '' : 's'} left before wrap-up.` });
         touchStatus({});
@@ -1059,7 +1275,12 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
         break;
     }
     if (uiRef.current.auto_scroll) {
-      requestAnimationFrame(() => scrollerRef.current?.scrollTo({ top: scrollerRef.current.scrollHeight, behavior: 'smooth' }));
+      requestAnimationFrame(() => {
+        const sc = scrollerRef.current;
+        if (!sc) return;
+        const nearBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160;
+        if (nearBottom) sc.scrollTo({ top: sc.scrollHeight, behavior: 'auto' });
+      });
     }
   };
 
@@ -1177,7 +1398,12 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
       // UI may flip `isLoading` back off.
       if (stillMyRun()) setIsLoading(false);
       if (ui.auto_scroll) {
-        requestAnimationFrame(() => scrollerRef.current?.scrollTo({ top: scrollerRef.current.scrollHeight, behavior: 'smooth' }));
+        requestAnimationFrame(() => {
+          const sc = scrollerRef.current;
+          if (!sc) return;
+          const nearBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160;
+          if (nearBottom) sc.scrollTo({ top: sc.scrollHeight, behavior: 'auto' });
+        });
       }
     }
   };
@@ -1251,11 +1477,91 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   // with the fun headline above it and the suggestion cards below it.
   const isEmptyState = messages.length === 0;
 
+  // Group each user turn's intermediate tool calls and narration into ONE
+  // collapsed-by-default ActivityGroup pill so the chat stays focused on the
+  // prompt and the final answer.
+  const renderEntries = useMemo(() => {
+    type Entry =
+      | { kind: 'message'; msg: Message }
+      | { kind: 'activity'; id: string; items: Message[]; working: boolean };
+
+    const isErrorMsg = (m: Message) =>
+      m.role === 'assistant' &&
+      (m.content.startsWith('Error:') || m.content.startsWith('Send failed:'));
+    const hasVisibleText = (m: Message) => m.role === 'assistant' && m.content.trim().length > 0;
+    const isBusyMsg = (m: Message) =>
+      m.role === 'assistant' && !!(m.isStreaming || m.thinking?.isThinking);
+
+    const out: Entry[] = [];
+    let i = 0;
+    while (i < visibleMessages.length) {
+      const m = visibleMessages[i];
+      if (m.role === 'user') {
+        out.push({ kind: 'message', msg: m });
+        i++;
+        continue;
+      }
+
+      // Collect all non-user items belonging to this response turn.
+      const slice: Message[] = [];
+      while (i < visibleMessages.length && visibleMessages[i].role !== 'user') {
+        slice.push(visibleMessages[i]);
+        i++;
+      }
+      const isLastSlice = i === visibleMessages.length;
+
+      // Pick the single final answer to keep visible outside the fold:
+      // prefer the last non-tool-call assistant message with text; otherwise
+      // any last assistant message that is streaming/thinking or has text.
+      let keepIdx = -1;
+      for (let j = slice.length - 1; j >= 0; j--) {
+        const s = slice[j];
+        if (s.role === 'assistant' && !s.toolCalls?.length && hasVisibleText(s)) {
+          keepIdx = j;
+          break;
+        }
+      }
+      if (keepIdx < 0) {
+        for (let j = slice.length - 1; j >= 0; j--) {
+          const s = slice[j];
+          if (isBusyMsg(s) || (s.role === 'assistant' && s.thinking && s.thinking.steps.length > 0)) {
+            keepIdx = j;
+            break;
+          }
+        }
+      }
+
+      const folded: Message[] = [];
+      const trailing: Message[] = [];
+      slice.forEach((s, idx) => {
+        if (idx === keepIdx || isErrorMsg(s)) {
+          trailing.push(s);
+        } else {
+          // Drop completely blank assistant stubs (no text, no thinking, no tool output).
+          if (s.role === 'assistant' && !hasVisibleText(s) && !isBusyMsg(s) && !(s.thinking?.steps.length)) {
+            return;
+          }
+          folded.push(s);
+        }
+      });
+
+      if (folded.length > 0) {
+        out.push({
+          kind: 'activity',
+          id: `act-${slice[0].id}`,
+          items: folded,
+          working: isLastSlice && isLoading,
+        });
+      }
+      for (const s of trailing) {
+        out.push({ kind: 'message', msg: s });
+      }
+    }
+    return out;
+  }, [visibleMessages, isLoading]);
+
   return (
-    <div style={{display:'flex', flexDirection:'column', flex:1, minHeight:0, background:'transparent', position:'relative',
-      // Dock the composer column beside the artifact viewer instead of
-      // letting it continue underneath the overlay.
-      marginRight: artifactOpen ? drawerWidth : 0, transition: 'margin-right 0.2s ease'}}>
+    <div style={{display:'flex', flexDirection:'column', flex:1, minHeight:0, background:'transparent', position:'relative'}}>
       {/* Messages — collapsed on the home screen; the empty-state hero lives
           inside the dock below so the composer can center vertically. */}
       <div
@@ -1266,17 +1572,31 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
       >
         <div style={{width:'100%', maxWidth:'768px', margin:'0 auto', flex:1, display:'flex', flexDirection:'column', padding:'24px 20px 0', gap:'0', minHeight:'100%'}}>
           <div style={{display:'flex', flexDirection:'column', gap:'0', paddingBottom:'24px'}}>
-            {visibleMessages.map(msg => (
-              <MemoBubble
-                key={msg.id}
-                message={msg}
-                compact={ui.compact_mode}
-                onOpenArtifact={openArtifact}
-                onPreviewFile={openFileArtifact}
-                genUiEnabled={ui.generative_ui !== false}
-                onOpenUiAction={handleOpenUiAction}
-              />
-            ))}
+            {renderEntries.map(entry =>
+              entry.kind === 'message' ? (
+                <MemoBubble
+                  key={entry.msg.id}
+                  message={entry.msg}
+                  compact={ui.compact_mode}
+                  onOpenArtifact={openArtifact}
+                  onPreviewFile={openFileArtifact}
+                  genUiEnabled={ui.generative_ui !== false}
+                  onOpenUiAction={handleOpenUiAction}
+                />
+              ) : (
+                <ActivityGroup
+                  key={entry.id}
+                  items={entry.items}
+                  working={entry.working}
+                  compact={ui.compact_mode}
+                  onOpenArtifact={openArtifact}
+                  onPreviewFile={openFileArtifact}
+                  genUiEnabled={ui.generative_ui !== false}
+                  onOpenUiAction={handleOpenUiAction}
+                />
+              ),
+            )}
+            {subagentRuns.length > 0 && <SubagentGroup runs={subagentRuns} />}
             <div ref={messagesEndRef} />
           </div>
         </div>
@@ -1430,15 +1750,6 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
           />
         </div>
       </div>
-      {artifactOpen && (
-        <ArtifactDrawer
-          artifacts={artifacts}
-          activeId={activeArtifactId}
-          onSelect={setActiveArtifactId}
-          onClose={() => setArtifactOpen(false)}
-          onWidthChange={setDrawerWidth}
-        />
-      )}
       {showMcpDialog && (
         <div style={{position:'fixed', inset:0, background:'rgba(0, 0, 0, 0.40)', backdropFilter:'blur(10px)', display:'flex', alignItems:'center', justifyContent:'center', zIndex:100, padding:'16px'}}>
           <div className="panel" style={{width:'100%', maxWidth:'520px', padding:'22px', borderRadius:'26px', border:'1px solid var(--line)', background:'var(--surface)', boxShadow:'0 40px 80px -40px rgba(0,0,0,0.40)'}}>
@@ -1666,6 +1977,9 @@ function MessageBubble({ message, compact = false, onOpenArtifact, onPreviewFile
   // 3. Assistant Message (with ChatGPT o1/o3 reasoning fold)
   const isCurrentlyBusy = message.isStreaming || message.thinking?.isThinking;
   const hasContent = message.content.length > 0;
+  if (!isCurrentlyBusy && !hasContent && !(message.thinking && message.thinking.steps.length > 0)) {
+    return null;
+  }
 
   return (
     <div style={{ display: 'flex', gap: '12px', padding: compact ? '8px 0' : '18px 0', alignItems: 'flex-start' }}>
@@ -1752,6 +2066,86 @@ function MessageBubble({ message, compact = false, onOpenArtifact, onPreviewFile
 // so without this every bubble (and its markdown parse) re-renders per tick.
 // Only the bubble whose `message` object identity changed re-renders.
 const MemoBubble = memo(MessageBubble);
+
+/**
+ * Collapsible summary pill folding all intermediate tool calls and step
+ * narration between a user prompt and the final assistant answer.
+ */
+function ActivityGroup({
+  items,
+  working,
+  compact,
+  onOpenArtifact,
+  onPreviewFile,
+  genUiEnabled,
+  onOpenUiAction,
+}: {
+  items: Message[];
+  working: boolean;
+  compact?: boolean;
+  onOpenArtifact?: (a: { language: string; code: string; title: string }) => void;
+  onPreviewFile?: (path: string) => void;
+  genUiEnabled: boolean;
+  onOpenUiAction: (event: OpenUiActionEvent) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const toolCount = items.filter(m => m.role === 'tool').length;
+  const noteCount = items.filter(m => m.role === 'assistant' && m.content.trim().length > 0).length;
+
+  const parts: string[] = [];
+  if (toolCount > 0) parts.push(`${toolCount} tool call${toolCount === 1 ? '' : 's'}`);
+  if (noteCount > 0) parts.push(`${noteCount} step${noteCount === 1 ? '' : 's'}`);
+  const summary = parts.length > 0 ? parts.join(' · ') : `${items.length} step${items.length === 1 ? '' : 's'}`;
+
+  return (
+    <div style={{ padding: compact ? '4px 0 2px' : '8px 0 4px', marginLeft: '44px' }}>
+      <button
+        type="button"
+        onClick={() => setOpen(v => !v)}
+        className="mv-activity-toggle"
+        aria-expanded={open}
+      >
+        <span
+          aria-hidden="true"
+          style={{
+            display: 'inline-block',
+            transform: open ? 'rotate(90deg)' : 'rotate(0deg)',
+            transition: 'transform 0.14s ease',
+            fontSize: '10px',
+            lineHeight: 1,
+          }}
+        >
+          ▸
+        </span>
+        {working && <span className="mv-activity-dot" aria-hidden="true" />}
+        <span>{working ? `Working · ${summary}` : `Worked through ${summary}`}</span>
+      </button>
+      {open && (
+        <div className="mv-activity-body">
+          {items.map(msg =>
+            msg.role === 'tool' ? (
+              <MemoBubble
+                key={msg.id}
+                message={msg}
+                compact
+                onOpenArtifact={onOpenArtifact}
+                onPreviewFile={onPreviewFile}
+                genUiEnabled={genUiEnabled}
+                onOpenUiAction={onOpenUiAction}
+              />
+            ) : (
+              <div key={msg.id} className="mv-activity-note">
+                <div style={{ fontSize: '12.5px', lineHeight: 1.5, color: 'var(--muted)' }}>
+                  {msg.content}
+                </div>
+              </div>
+            ),
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function CopySnippet({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);

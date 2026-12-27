@@ -7,8 +7,16 @@ interface ArtifactDrawerProps {
   activeId: string | null;
   onSelect: (id: string) => void;
   onClose: () => void;
+  /** Optional handler to close an individual file tab (Chrome-style ×). */
+  onCloseTab?: (id: string) => void;
   /** Current width in px, reported upward so the chat can narrow beside it. */
   onWidthChange?: (w: number) => void;
+  /** When true, fills the docked Preview card inside RightDock instead of rendering as a fixed overlay. */
+  docked?: boolean;
+  /** Docked-mode maximize state (Preview fills full dock height). */
+  maximized?: boolean;
+  onToggleMaximize?: () => void;
+  onCollapse?: () => void;
 }
 
 function extFor(a: Artifact): string {
@@ -21,7 +29,18 @@ function extFor(a: Artifact): string {
  * render in a sandboxed iframe (`allow-scripts`, no same-origin), Markdown
  * through our own renderer. Draggable left edge; Esc closes.
  */
-export default function ArtifactDrawer({ artifacts, activeId, onSelect, onClose, onWidthChange }: ArtifactDrawerProps) {
+export default function ArtifactDrawer({
+  artifacts,
+  activeId,
+  onSelect,
+  onClose,
+  onCloseTab,
+  onWidthChange,
+  docked = false,
+  maximized = false,
+  onToggleMaximize,
+  onCollapse,
+}: ArtifactDrawerProps) {
   const active = artifacts.find(a => a.id === activeId) ?? null;
   const index = active ? artifacts.findIndex(a => a.id === active.id) : -1;
   const [tab, setTab] = useState<'preview' | 'code'>('preview');
@@ -44,20 +63,30 @@ export default function ArtifactDrawer({ artifacts, activeId, onSelect, onClose,
 
   // Draggable left edge (sidebar pattern). Persists across opens.
   const [width, setWidth] = useState<number>(() => {
+    const maxDefault = Math.max(360, Math.round(window.innerWidth * 0.44));
     try {
       const raw = localStorage.getItem('maverick.artifactWidth');
       const n = raw ? Number(raw) : NaN;
-      if (Number.isFinite(n) && n >= 360) return Math.min(n, 900);
+      if (Number.isFinite(n) && n >= 360) return Math.min(n, maxDefault);
     } catch { /* corrupted — fall back */ }
-    return 560;
+    return Math.min(520, maxDefault);
   });
   const widthRef = useRef(width);
   widthRef.current = width;
-  // Report the live width upward so the chat column narrows beside the
-  // drawer instead of continuing underneath it.
+  // Clamp drawer width on window resize so the chat column + composer stay usable.
   useEffect(() => {
-    onWidthChange?.(width);
-  }, [width, onWidthChange]);
+    const onResize = () => {
+      const maxAllowed = Math.max(340, Math.round(window.innerWidth * 0.52));
+      setWidth(prev => (prev > maxAllowed ? maxAllowed : prev));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  // Report the live width upward so the chat column narrows beside the
+  // overlay drawer (unused in docked mode, where flex handles layout).
+  useEffect(() => {
+    if (!docked) onWidthChange?.(width);
+  }, [docked, width, onWidthChange]);
   const startResize = (e: React.PointerEvent) => {
     e.preventDefault();
     const startX = e.clientX;
@@ -103,72 +132,139 @@ export default function ArtifactDrawer({ artifacts, activeId, onSelect, onClose,
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
-  const go = (dir: -1 | 1) => {
-    const next = artifacts[(index + dir + artifacts.length) % artifacts.length];
-    if (next) onSelect(next.id);
-  };
   // A workspace file renders from the loopback preview server (so its relative
   // CSS/JS resolve); a bare chat snippet has no file behind it, so it inlines
   // through `srcDoc`.
   const served = !!active.url;
+  const tabLabel = (a: Artifact) => a.title.split(/[\\/]/).pop()?.trim() || a.title || `file.${extFor(a)}`;
 
   return (
     <div
-      style={{
-        position: 'fixed',
-        top: 14,
-        right: 14,
-        bottom: 14,
-        width: `${width}px`,
-        maxWidth: 'calc(100vw - 100px)',
-        zIndex: 60,
-        background: 'var(--surface)',
-        backdropFilter: 'blur(24px) saturate(1.15)',
-        WebkitBackdropFilter: 'blur(24px) saturate(1.15)',
-        border: '1px solid rgba(255,255,255,0.55)',
-        borderRadius: '26px',
-        boxShadow: '0 32px 64px -32px rgba(0,0,0,0.40)',
-        display: 'flex',
-        flexDirection: 'column',
-        overflow: 'hidden',
-      }}
-      role="dialog"
+      style={
+        docked
+          ? {
+              position: 'relative',
+              width: '100%',
+              height: '100%',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+            }
+          : {
+              position: 'fixed',
+              top: 14,
+              right: 14,
+              bottom: 14,
+              width: `${width}px`,
+              maxWidth: 'calc(100vw - 100px)',
+              zIndex: 60,
+              background: 'var(--surface)',
+              backdropFilter: 'blur(24px) saturate(1.15)',
+              WebkitBackdropFilter: 'blur(24px) saturate(1.15)',
+              border: '1px solid rgba(255,255,255,0.55)',
+              borderRadius: '26px',
+              boxShadow: '0 32px 64px -32px rgba(0,0,0,0.40)',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+            }
+      }
+      role={docked ? 'region' : 'dialog'}
       aria-label="Artifact viewer"
     >
-      {/* Drag handle */}
-      <div
-        onPointerDown={startResize}
-        title="Drag to resize"
-        style={{
-          position: 'absolute',
-          left: '-6px',
-          top: 0,
-          bottom: 0,
-          width: '12px',
-          cursor: 'ew-resize',
-          zIndex: 2,
-          touchAction: 'none',
-        }}
-      />
-      {/* Title row */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 12px 0' }}>
-        <div className="mono" style={{ fontSize: '11px', color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-          Artifact
+      {/* Drag handle (overlay mode only; docked mode uses RightDock handles) */}
+      {!docked && (
+        <div
+          onPointerDown={startResize}
+          title="Drag to resize"
+          style={{
+            position: 'absolute',
+            left: '-6px',
+            top: 0,
+            bottom: 0,
+            width: '12px',
+            cursor: 'ew-resize',
+            zIndex: 2,
+            touchAction: 'none',
+          }}
+        />
+      )}
+      {/* Chrome-style tab bar */}
+      <div className="mv-chrome-tabbar">
+        <div className="mv-chrome-tabstrip" role="tablist" aria-label="Preview tabs">
+          {artifacts.map(a => {
+            const isActive = a.id === active.id;
+            return (
+              <div
+                key={a.id}
+                role="tab"
+                aria-selected={isActive}
+                title={a.title}
+                onClick={() => onSelect(a.id)}
+                className={`mv-chrome-tab${isActive ? ' is-active' : ''}`}
+              >
+                <span className="mv-chrome-tab__ext mono">{extFor(a)}</span>
+                <span className="mv-chrome-tab__label">{tabLabel(a)}</span>
+                {onCloseTab && artifacts.length > 1 && (
+                  <button
+                    type="button"
+                    className="mv-chrome-tab__close"
+                    aria-label={`Close ${tabLabel(a)}`}
+                    onClick={e => {
+                      e.stopPropagation();
+                      onCloseTab(a.id);
+                    }}
+                  >
+                    <svg width="9" height="9" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+                      <path d="M2.5 2.5 L9.5 9.5 M9.5 2.5 L2.5 9.5" />
+                    </svg>
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </div>
-        <div style={{ flex: 1, minWidth: 0, fontSize: '13px', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={active.title}>
-          {active.title}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '2px', paddingRight: '8px', flexShrink: 0 }}>
+          {docked && onCollapse && (
+            <button
+              type="button"
+              className="btn-ghost btn-ico"
+              onClick={onCollapse}
+              aria-label="Collapse preview"
+              title="Collapse preview"
+              style={{ borderRadius: '999px', flexShrink: 0 }}
+            >
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M2.5 8.5h7" /></svg>
+            </button>
+          )}
+          {docked && onToggleMaximize && (
+            <button
+              type="button"
+              className="btn-ghost btn-ico"
+              onClick={onToggleMaximize}
+              aria-label={maximized ? 'Restore split view' : 'Expand preview'}
+              title={maximized ? 'Show workspace below' : 'Expand preview'}
+              style={{ borderRadius: '999px', flexShrink: 0 }}
+            >
+              {maximized ? (
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="2" y="4" width="6" height="6" rx="1" />
+                  <path d="M4.5 4V2.5a.5.5 0 0 1 .5-.5h4.5a.5.5 0 0 1 .5.5V7a.5.5 0 0 1-.5.5H8" />
+                </svg>
+              ) : (
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round">
+                  <rect x="2" y="2" width="8" height="8" rx="1.2" />
+                </svg>
+              )}
+            </button>
+          )}
+          <button className="btn-ghost btn-ico" onClick={onClose} aria-label="Close viewer" title="Close preview" style={{ borderRadius: '999px', flexShrink: 0 }}>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M2 2 L10 10 M10 2 L2 10" /></svg>
+          </button>
         </div>
-        {artifacts.length > 1 && (
-          <div className="mono" style={{ fontSize: '11px', color: 'var(--faint)', whiteSpace: 'nowrap' }}>
-            {index + 1} of {artifacts.length}
-          </div>
-        )}
-        <button className="btn-ghost btn-ico" onClick={onClose} aria-label="Close viewer" style={{ borderRadius: '999px', flexShrink: 0 }}>
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M2 2 L10 10 M10 2 L2 10" /></svg>
-        </button>
       </div>
       {/* Toolbar row */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '10px 12px', borderBottom: '1px solid var(--line)' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 12px', borderBottom: '1px solid var(--line)', background: 'var(--surface)' }}>
         <div style={{ display: 'flex', gap: '4px', background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 999, padding: '2px' }}>
           {(['preview', 'code'] as const).map(t => (
             <button
@@ -189,12 +285,6 @@ export default function ArtifactDrawer({ artifacts, activeId, onSelect, onClose,
             </button>
           ))}
         </div>
-        {artifacts.length > 1 && (
-          <span style={{ display: 'inline-flex', gap: '2px' }}>
-            <button className="btn-ghost btn-ico" onClick={() => go(-1)} aria-label="Previous artifact" style={{ borderRadius: '8px' }}>‹</button>
-            <button className="btn-ghost btn-ico" onClick={() => go(1)} aria-label="Next artifact" style={{ borderRadius: '8px' }}>›</button>
-          </span>
-        )}
         <span style={{ flex: 1 }} />
         <button className="btn-ghost" onClick={copy} style={{ borderRadius: 999, fontSize: '12px' }}>
           {copied ? 'Copied!' : 'Copy'}
@@ -239,7 +329,21 @@ export default function ArtifactDrawer({ artifacts, activeId, onSelect, onClose,
                 {active.note}
               </div>
             )}
-            <pre className="mono" style={{ margin: 0, fontSize: '12px', lineHeight: 1.6, whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: 'var(--code-fg)' }}>
+            <pre
+              className="mono"
+              style={{
+                margin: 0,
+                padding: '12px 14px',
+                borderRadius: '12px',
+                background: 'var(--panel-2)',
+                border: '1px solid var(--line)',
+                fontSize: '12px',
+                lineHeight: 1.6,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                color: 'var(--text)',
+              }}
+            >
               <code>{active.code}</code>
             </pre>
           </div>
