@@ -64,7 +64,8 @@ impl OpenAiProvider {
             model: model.clone(),
             api_backend: backend,
             context_window: profile.context_window,
-            stream_tool_calls: true,
+            // xAI-specific field; OpenAI's Responses API rejects it with HTTP 400.
+            stream_tool_calls: false,
             force_http1: false,
             ..Default::default()
         };

@@ -19,6 +19,7 @@ use xai_grok_sampling_types::ConversationItem;
 
 /// JSONL-based chat persistence.
 /// Each session's history is stored in `app_data/sessions/<id>/chat_history.jsonl`.
+#[derive(Clone)]
 pub struct JsonlChatPersistence {
     sessions_dir: PathBuf,
     writer: Arc<Mutex<BufWriter<File>>>,
@@ -361,7 +362,29 @@ impl SessionManager {
         lock(&self.sessions).get(session_id).cloned()
     }
 
-    /// List all session IDs, ordered by most recently modified first.
+    /// Return `true` once a session has at least one persisted or in-memory
+    /// user prompt (so newly created blank/system-only chats stay out of the
+    /// history sidebar until the user actually sends something).
+    fn session_has_user_message(&self, session_id: &str, history_path: &std::path::Path) -> bool {
+        if let Some(p) = self.peek(session_id) {
+            return lock(&p.history).iter().any(|(_, item)| {
+                matches!(item, ConversationItem::User(_))
+            });
+        }
+        let Ok(file) = File::open(history_path) else {
+            return false;
+        };
+        let reader = BufReader::new(file);
+        for line in reader.lines().map_while(Result::ok) {
+            if line.contains("\"type\":\"user\"") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// List all session IDs with at least one user prompt, ordered by most
+    /// recently modified first.
     pub fn list_sessions(&self) -> Vec<String> {
         let sessions_dir = self.app_data_dir.join("sessions");
         if !sessions_dir.exists() {
@@ -374,8 +397,15 @@ impl SessionManager {
             .flat_map(|rd| rd.filter_map(|e| e.ok()))
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
-                let modified = e
-                    .metadata()
+                let history_path = e.path().join("chat_history.jsonl");
+                if !self.session_has_user_message(&name, &history_path) {
+                    return None;
+                }
+                // On Windows NTFS, appending to `chat_history.jsonl` does not
+                // reliably update the parent folder's mtime, so prefer the
+                // history file's modification time when ordering sessions.
+                let modified = std::fs::metadata(&history_path)
+                    .or_else(|_| e.metadata())
                     .and_then(|m| m.modified())
                     .unwrap_or(std::time::UNIX_EPOCH);
                 Some((modified, name))
@@ -642,6 +672,38 @@ mod tests {
 
         let opened = manager.get_or_create("yes").unwrap();
         assert!(Arc::ptr_eq(&manager.peek("yes").unwrap(), &opened));
+    }
+
+    #[test]
+    fn cloned_persistence_shares_live_history_with_manager_peek() {
+        let app = temp_app("shared-live");
+        let manager = SessionManager::new(app).unwrap();
+        let cached = manager.get_or_create("s-live").unwrap();
+        assert!(cached.history_with_timestamps().is_empty());
+
+        let mut writer_clone = (*cached).clone();
+        writer_clone.persist_message(&ConversationItem::user("hello after wake"));
+
+        let peeked = manager.peek("s-live").unwrap();
+        let items = peeked.history_with_timestamps();
+        assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn list_sessions_hides_empty_and_system_only_sessions() {
+        let app = temp_app("hide-empty");
+        let manager = SessionManager::new(app).unwrap();
+
+        // Empty session directory (no messages)
+        let _empty = manager.get_or_create("s-empty").unwrap();
+        // System-only session (no user prompt)
+        let mut sys_only = (*manager.get_or_create("s-sys").unwrap()).clone();
+        sys_only.persist_message(&ConversationItem::system("rules only"));
+        // Active session with a real user prompt
+        let mut real = (*manager.get_or_create("s-real").unwrap()).clone();
+        real.persist_message(&ConversationItem::user("hello"));
+
+        assert_eq!(manager.list_sessions(), vec!["s-real".to_string()]);
     }
 
     #[test]

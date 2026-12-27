@@ -156,6 +156,49 @@ pub fn build_chat_handle(
     build_chat_handle_with_window(session_id, app_data_dir, None)
 }
 
+/// Create a chat-state actor backed by an existing [`JsonlChatPersistence`]
+/// handle so the live agent and `SessionManager` share one `history` vector
+/// and one `BufWriter` (preventing stale empty reads on reload/wake).
+pub fn build_chat_handle_with_persistence(
+    persistence: crate::session_store::JsonlChatPersistence,
+    context_window: Option<u64>,
+) -> anyhow::Result<ChatStateHandle> {
+    let (event_tx, _rx) = mpsc::unbounded_channel();
+
+    use xai_grok_sampling_types::ConversationItem;
+
+    let hist = persistence.history();
+    let initial_history = if hist.is_empty() {
+        vec![ConversationItem::system(
+            crate::prompts::AUTOMATION_SYSTEM_ADDENDUM,
+        )]
+    } else {
+        hist
+    };
+
+    Ok(ChatStateActor::spawn(
+        initial_history,
+        SamplingConfig {
+            base_url: String::new(),
+            model: "maverick".to_string(),
+            max_completion_tokens: None,
+            temperature: None,
+            top_p: None,
+            api_backend: ApiBackend::ChatCompletions,
+            extra_headers: Default::default(),
+            query_params: Default::default(),
+            env_http_headers: Default::default(),
+            context_window: NonZeroU64::new(context_window.unwrap_or(128_000))
+                .unwrap_or_else(|| NonZeroU64::new(128_000).expect("default context window nonzero")),
+            reasoning_effort: None,
+            stream_tool_calls: None,
+        },
+        Box::new(persistence),
+        event_tx,
+        tokio_util::sync::CancellationToken::new(),
+    ))
+}
+
 /// Create a chat-state actor, overriding the default 128k context window
 /// (e.g. with the active provider's native window, §5.6-E).
 pub fn build_chat_handle_with_window(

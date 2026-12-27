@@ -32,7 +32,8 @@ impl AnthropicProvider {
             model: model.clone(),
             api_backend: xai_grok_sampler::ApiBackend::Messages,
             context_window: profile.context_window,
-            stream_tool_calls: true,
+            // xAI-specific field; not used by Anthropic Messages API.
+            stream_tool_calls: false,
             force_http1: false,
             ..Default::default()
         };

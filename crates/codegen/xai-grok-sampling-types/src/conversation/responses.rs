@@ -143,8 +143,10 @@ impl From<&ConversationRequest> for rs::CreateResponse {
                 .clone()
                 .or_else(|| req.x_grok_conv_id.clone()),
             prompt_cache_retention: None,
-            reasoning: Some(rs::Reasoning {
-                effort: req.reasoning_effort.map(|e| e.to_responses_api()),
+            // Only send `reasoning` when reasoning effort is requested —
+            // non-reasoning models like `gpt-4o` reject `reasoning.summary`.
+            reasoning: req.reasoning_effort.map(|e| rs::Reasoning {
+                effort: Some(e.to_responses_api()),
                 summary: Some(rs::ReasoningSummary::Concise),
             }),
             safety_identifier: None,
