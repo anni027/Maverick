@@ -728,6 +728,11 @@ impl ConfigManager {
         self.config.read().await
     }
 
+    /// App data directory backing this config manager.
+    pub fn app_data_dir(&self) -> &Path {
+        &self.app_data_dir
+    }
+
     /// Get a write guard on the config.
     pub async fn write(&self) -> tokio::sync::RwLockWriteGuard<'_, MaverickConfig> {
         self.config.write().await

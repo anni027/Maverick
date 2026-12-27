@@ -42,7 +42,9 @@ pub use config::{
     McpServerConfig, MemoryConfig, MemoryScope, UiConfig, WorkspaceAccess,
 };
 pub use memory::{MemoryFileScope, MemoryStats, MemoryStore};
-pub use prompts::{AUTOMATION_BUDGET_REMINDER, AUTOMATION_SYSTEM_ADDENDUM};
+pub use prompts::{
+    AUTOMATION_BUDGET_REMINDER, AUTOMATION_SYSTEM_ADDENDUM, ORCHESTRATION_SYSTEM_BLOCK,
+};
 pub use providers::{
     Provider, ProviderCapabilities, ProviderConfig, ProviderInfo, ProviderInfoDto, ProviderKind,
     ProviderRegistry,
@@ -50,8 +52,13 @@ pub use providers::{
 pub use session_store::{JsonlChatPersistence, SessionManager};
 pub use skills::{SkillDto, discover_skills};
 pub use subagents::{
-    SUBAGENT_BUDGET_TURNS, SUBAGENT_MAX_DEPTH, SUBAGENT_TOOL_NAME, SubagentArgs, SubagentTask,
-    parse_subagent_args, render_subagent_summary, subagent_tool_spec,
+    AgentMode, AgentProfile, AgentProfileDto, MAX_CONCURRENT_SUBAGENTS, PLAN_TASKS_TOOL_NAME,
+    SUBAGENT_BUDGET_TURNS, SUBAGENT_MAX_DEPTH, SUBAGENT_TIMEOUT_SECS, SUBAGENT_TOOL_NAME,
+    SUBAGENTS_BATCH_TOOL_NAME, SubagentArgs, SubagentTask, ToolFilter, builtin_profiles,
+    load_agent_profiles, parse_plan_tasks_args, parse_subagent_args, parse_subagent_batch_args,
+    plan_tasks_tool_spec_with_profiles, render_subagent_batch_summary, render_subagent_summary,
+    should_auto_swarm, subagent_tool_spec, subagent_tool_spec_with_profiles,
+    subagents_batch_tool_spec_with_profiles,
 };
 pub use tools::{add_mcp_server, build_chat_handle, build_tool_bridge};
 pub use usage::{UsageLedger, UsageSnapshot};

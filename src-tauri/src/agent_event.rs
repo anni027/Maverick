@@ -95,6 +95,42 @@ pub enum AgentEvent {
         id: String,
         questions: Vec<PendingQuestion>,
     },
+    /// A child subagent started executing (parallel-safe via unique `id`).
+    SubagentStarted {
+        id: String,
+        agent: String,
+        mode: String,
+        goal: String,
+        budget_turns: u32,
+    },
+    /// Progress update from a running child subagent (`id` ties it to the
+    /// matching [`AgentEvent::SubagentStarted`] card so parallel runs never interleave).
+    SubagentProgress {
+        id: String,
+        turn: u32,
+        kind: String,
+        label: String,
+        detail: String,
+    },
+    /// A child subagent completed and returned its compact summary.
+    SubagentCompleted {
+        id: String,
+        agent: String,
+        summary: String,
+        turns_used: u32,
+        cost_usd: f64,
+        total_tokens: u64,
+        duration_ms: u64,
+    },
+    /// A child subagent failed, timed out, or was cancelled.
+    SubagentFailed {
+        id: String,
+        agent: String,
+        error: String,
+        turns_used: u32,
+        cost_usd: f64,
+        duration_ms: u64,
+    },
 }
 
 /// One selectable answer to an `ask_user` question.
@@ -184,6 +220,45 @@ impl AgentEventSink for PrintSink {
                     "[question {id}] {} question(s), first: {first}",
                     questions.len()
                 );
+            }
+            AgentEvent::SubagentStarted {
+                id,
+                agent,
+                mode,
+                goal,
+                budget_turns,
+            } => {
+                println!("[subagent {id} started] {agent} ({mode}, budget={budget_turns}): {goal}");
+            }
+            AgentEvent::SubagentProgress {
+                id,
+                turn,
+                kind,
+                label,
+                ..
+            } => {
+                println!("[subagent {id} t{turn}] {kind}: {label}");
+            }
+            AgentEvent::SubagentCompleted {
+                id,
+                agent,
+                turns_used,
+                cost_usd,
+                duration_ms,
+                ..
+            } => {
+                println!(
+                    "[subagent {id} done] {agent} ({turns_used} turns, ${cost_usd:.4}, {duration_ms}ms)"
+                );
+            }
+            AgentEvent::SubagentFailed {
+                id,
+                agent,
+                error,
+                turns_used,
+                ..
+            } => {
+                println!("[subagent {id} failed] {agent} ({turns_used} turns): {error}");
             }
         }
     }
