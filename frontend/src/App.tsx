@@ -266,18 +266,15 @@ export default function App() {
       console.error('Failed to delete session', e);
     }
   };
-  const handleRenameSession = async (oldId: string, newId: string) => {
-    const trimmed = newId.trim();
-    if (!trimmed || trimmed === oldId) return;
+  const handleRenameTitle = async (id: string, title: string) => {
+    const trimmed = title.trim().slice(0, 120);
+    if (!trimmed || (titles[id] ?? id) === trimmed) return;
     try {
-      await invoke('rename_session', { old_id: oldId, new_id: trimmed });
-      const updated = sessions.map(s => (s === oldId ? trimmed : s));
-      setSessions(updated);
-      if (sessionId === oldId) {
-        setSessionId(trimmed);
-      }
+      await invoke('set_session_title', { session_id: id, title: trimmed });
+      // Optimistic update so the header/sidebar don't wait on a round trip.
+      setTitles(prev => ({ ...prev, [id]: trimmed }));
     } catch (e) {
-      console.error('Failed to rename session', e);
+      console.error('Failed to set session title', e);
     }
   };
 
@@ -412,7 +409,7 @@ export default function App() {
   return (
     <div className="mv-shell">
       {showSidebar && (
-        <div className="mv-sidebar-card" style={{ width: sidebarWidth, minWidth: sidebarWidth }}>
+        <div className="mv-sidebar-card liquid-glass" style={{ width: sidebarWidth, minWidth: sidebarWidth }}>
           <div className="sidebar-resize" onPointerDown={startSidebarResize} role="separator" aria-orientation="vertical" aria-label="Resize sidebar" />
           <SessionSidebar
             sessions={sessions}
@@ -421,7 +418,7 @@ export default function App() {
             onSelect={handleSelectSession}
             onNew={handleNewSession}
             onDelete={handleDeleteSession}
-            onRename={handleRenameSession}
+            onRenameTitle={handleRenameTitle}
             onOpenSettings={()=>setShowSettings(true)}
             onToggleSidebar={()=>setShowSidebar(false)}
             onToggleWorkspace={()=>setShowWorkspace(v => !v)}
@@ -431,7 +428,7 @@ export default function App() {
       )}
 
       <div className="mv-main">
-        <header className="mv-header-card">
+        <header className="mv-header-card liquid-glass">
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
             {!showSidebar && (
               <button
@@ -497,7 +494,7 @@ export default function App() {
         </header>
 
         <div className="mv-content">
-          <div className="mv-chat-card">
+          <div className="mv-chat-card liquid-glass">
             <Chat
               sessionId={sessionId}
               onAddMcp={handleAddMcp}

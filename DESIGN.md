@@ -53,6 +53,13 @@ Status colors are desaturated (muted red/green) for legibility only.
 
 ## Motion
 
-- Cards and menus ease in at 160–220ms.
-- Hover lift on accent actions; press scale 0.96–0.99.
+- Cards and menus ease in at 160-220ms.
+- Hover lift on accent actions; press scale 0.96-0.99.
 - All motion respects `prefers-reduced-motion`.
+
+## Streaming, Titles & Liquid Glass
+
+- **Sentence streaming**: assistant prose reveals complete sentences only. `StreamSentences.tsx` splits the stream at terminal punctuation (outside inline code) and renders each sentence as `.mv-sentence` with a 460ms blur/fade-in; the forming tail is held back so the transcript never writes word by word. The settled render switches to full Markdown.
+- **Session titles**: titles are independent of immutable session ids. `set_session_title` updates the title map; the sidebar pencil (or double-click) renames the title and keeps the id/history directory intact.
+- **Thinking level stepper**: the composer's thinking menu adds −/plus stepper controls alongside the slider, with live level label and disabled bounds.
+- **Liquid glass engine**: `LiquidGlass.tsx` plus `.liquid-glass` in `index.css` — 30px blur/saturate, drifting 240% gradient, bright hairline edge, inner highlights, optional specular sweep. Applied to the sidebar, header, chat card, workspace panel, composer, and artifact drawer. Strictly monochrome.

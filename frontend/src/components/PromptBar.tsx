@@ -638,7 +638,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
   return (
     <div
       ref={rootRef}
-      className={`prompt-bar${className ? ` ${className}` : ''}`}
+      className={`prompt-bar liquid-glass${className ? ` ${className}` : ''}`}
       data-busy={busy ? '' : undefined}
       data-max={maxed ? '' : undefined}
       style={
@@ -658,18 +658,39 @@ const PromptBar: React.FC<PromptBarProps> = ({
           className="prompt-bar__menu"
           role={open === 'effort' ? 'dialog' : 'listbox'}
           aria-label={
-            open === 'at' ? 'Sources' : open === 'slash' ? 'Commands' : open === 'model' ? 'Models' : 'Effort'
+            open === 'at' ? 'Sources' : open === 'slash' ? 'Commands' : open === 'model' ? 'Models' : 'Thinking level'
           }
           data-kind={open}
         >
           {open === 'effort' ? (
             <>
               <div className="prompt-bar__effort-head">
-                <span className="prompt-bar__effort-title">Effort</span>
+                <span className="prompt-bar__effort-title">Thinking level</span>
                 <span className="prompt-bar__effort-level">{level}</span>
-                <span className="prompt-bar__effort-help" title="Higher effort thinks longer before answering">
+                <span className="prompt-bar__effort-help" title="Higher thinking levels reason longer before answering">
                   <HugeiconsIcon icon={HelpCircleIcon} size={14} strokeWidth={1.8} />
                 </span>
+              </div>
+              <div className="prompt-bar__thinking-stepper" role="group" aria-label="Thinking level stepper">
+                <button
+                  type="button"
+                  className="prompt-bar__step-btn"
+                  onClick={() => setEffort(effortIndex - 1)}
+                  disabled={effortIndex === 0}
+                  aria-label="Thinking level: less"
+                >
+                  −
+                </button>
+                <span className="prompt-bar__thinking-level" aria-live="polite">{level}</span>
+                <button
+                  type="button"
+                  className="prompt-bar__step-btn"
+                  onClick={() => setEffort(effortIndex + 1)}
+                  disabled={effortIndex === efforts.length - 1}
+                  aria-label="Thinking level: more"
+                >
+                  +
+                </button>
               </div>
               <div className="prompt-bar__effort-ends">
                 <span>Faster</span>
@@ -679,7 +700,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
                 className="prompt-bar__effort-track"
                 role="slider"
                 tabIndex={0}
-                aria-label="Effort"
+                aria-label="Thinking level"
                 aria-valuemin={0}
                 aria-valuemax={efforts.length - 1}
                 aria-valuenow={effortIndex}
@@ -859,7 +880,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
             <button
               type="button"
               className="prompt-bar__pick"
-              aria-label="Choose effort"
+              aria-label="Choose thinking level"
               aria-expanded={effortOpen}
               data-on={effortOpen ? '' : undefined}
               data-max={maxed ? '' : undefined}

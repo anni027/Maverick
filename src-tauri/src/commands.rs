@@ -635,6 +635,31 @@ pub async fn list_session_titles(
     Ok(state.session_manager.titles())
 }
 
+/// Set a session's display title without touching its immutable id.
+///
+/// Renaming a chat must not move its history directory or re-bind the agent
+/// loop, so this updates only the title map that the sidebar/header read.
+#[command(rename_all = "snake_case")]
+pub async fn set_session_title(
+    session_id: String,
+    title: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    crate::session_store::validate_session_id(&session_id).map_err(|e| e.to_string())?;
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("Session title cannot be empty".to_string());
+    }
+    if title.chars().count() > 120 {
+        return Err("Session title cannot exceed 120 characters".to_string());
+    }
+    state
+        .session_manager
+        .set_title(&session_id, title)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[command(rename_all = "snake_case")]
 pub async fn delete_session(session_id: String, state: State<'_, AppState>) -> Result<(), String> {
     if let Some(agent) = state.agent_loops.write().await.remove(&session_id) {

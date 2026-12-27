@@ -1,6 +1,7 @@
 import React, { memo, useMemo, useState } from 'react';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
+import SentenceStream from './StreamSentences';
 
 interface MarkdownRendererProps {
   content: string;
@@ -10,9 +11,11 @@ interface MarkdownRendererProps {
   /** While streaming, skip KaTeX (re-parsed per stream tick) and render raw
    *  text; the settled render does full math once. */
   streaming?: boolean;
+  /** Reveal prose sentence-by-sentence with a blur-in while streaming. */
+  animateSentences?: boolean;
 }
 
-function MarkdownRenderer({ content, onOpenArtifact, streaming }: MarkdownRendererProps) {
+function MarkdownRenderer({ content, onOpenArtifact, streaming, animateSentences = false }: MarkdownRendererProps) {
   // Parse once per content change: the parent re-renders ~10x/sec while
   // streaming, and without this every tick re-parsed the full message.
   const blocks = useMemo(() => parseBlocks(content), [content]);
@@ -21,7 +24,13 @@ function MarkdownRenderer({ content, onOpenArtifact, streaming }: MarkdownRender
   return (
     <div className="markdown-body" style={{ lineHeight: 1.7, fontSize: '14.5px', color: 'var(--text)' }}>
       {blocks.map((block, idx) => (
-        <BlockView key={idx} block={block} onOpenArtifact={onOpenArtifact} streaming={streaming} />
+        <BlockView
+          key={idx}
+          block={block}
+          onOpenArtifact={onOpenArtifact}
+          streaming={streaming}
+          animateSentences={animateSentences}
+        />
       ))}
     </div>
   );
@@ -201,7 +210,7 @@ function parseBlocks(raw: string): Block[] {
 // Component Renderers
 // -----------------------------------------------------------------------------
 
-function BlockView({ block, onOpenArtifact, streaming }: { block: Block; onOpenArtifact?: (a: { language: string; code: string; title: string }) => void; streaming?: boolean }) {
+function BlockView({ block, onOpenArtifact, streaming, animateSentences }: { block: Block; onOpenArtifact?: (a: { language: string; code: string; title: string }) => void; streaming?: boolean; animateSentences?: boolean }) {
   switch (block.type) {
     case 'heading': {
       const Tag = (`h${Math.min(block.level, 6)}` as keyof JSX.IntrinsicElements) || 'h4';
@@ -308,7 +317,11 @@ function BlockView({ block, onOpenArtifact, streaming }: { block: Block; onOpenA
     case 'paragraph':
       return (
         <p style={{ margin: '8px 0', lineHeight: 1.7, color: 'var(--text)' }}>
-          <InlineContent text={block.text} streaming={streaming} />
+          {animateSentences && streaming ? (
+            <SentenceStream text={block.text} />
+          ) : (
+            <InlineContent text={block.text} streaming={streaming} />
+          )}
         </p>
       );
 

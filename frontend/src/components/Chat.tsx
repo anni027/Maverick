@@ -12,6 +12,7 @@ import ComposerPlusMenu, { Attachment, fmtBytes } from './ComposerPlusMenu';
 import PromptBar, { PromptBarModel } from './PromptBar';
 import ArtifactDrawer from './ArtifactDrawer';
 import QuestionCard from './QuestionCard';
+import LiquidGlass from './LiquidGlass';
 import ThoughtLine from './ThoughtLine';
 import CallChip, { CallChipIcon } from './CallChip';
 import { OpenUiBlock, splitOpenUiSegments, MarkdownProseBlock, type ActionEvent as OpenUiActionEvent } from '../openui/library';
@@ -34,7 +35,12 @@ function AssistantContent({ content, streaming, genUiEnabled, onOpenArtifact, on
   );
   // Escape hatch: with generative UI off, this is byte-for-byte the old path.
   if (!genUiEnabled) {
-    return <MarkdownRenderer content={content} onOpenArtifact={onOpenArtifact} streaming={streaming} />;
+    return <MarkdownRenderer
+      content={content}
+      onOpenArtifact={onOpenArtifact}
+      streaming={streaming}
+      animateSentences={!!streaming}
+    />;
   }
   if (!segments || segments.every(s => s.kind === 'text')) {
     return <MarkdownProseBlock text={content} isStreaming={streaming} onOpenArtifact={onOpenArtifact} />;
@@ -1295,7 +1301,19 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
           style={{ width: '100%', maxWidth: '768px', display: 'flex', flexDirection: 'column', gap: isEmptyState ? '18px' : '8px' }}
         >
           {isEmptyState && (
-            <div style={{display:'flex', flexDirection:'column', alignItems:'center', gap:'16px', textAlign:'center'}}>
+            <LiquidGlass
+              variant="soft"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: '16px',
+                textAlign: 'center',
+                padding: '26px 22px',
+                borderRadius: '24px',
+                maxWidth: '560px',
+              }}
+            >
               <div style={{
                 width:'64px', height:'64px', borderRadius:'22px',
                 background:'var(--accent-gradient)',
@@ -1342,7 +1360,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
                   </button>
                 ))}
               </div>
-            </div>
+            </LiquidGlass>
           )}
           {runHere && runBanner && (
             <div

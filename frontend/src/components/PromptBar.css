@@ -397,6 +397,51 @@
   color: var(--pb-muted);
 }
 
+.prompt-bar__thinking-stepper {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.prompt-bar__step-btn {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid var(--pb-hover);
+  background: var(--pb-hover);
+  color: var(--pb-ink);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 120ms ease, transform 120ms var(--pb-ease-out);
+}
+
+.prompt-bar__step-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--pb-ink) 14%, transparent);
+}
+
+.prompt-bar__step-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.prompt-bar__step-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.prompt-bar__thinking-level {
+  min-width: 88px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pb-ink);
+}
+
 .prompt-bar__effort-ends {
   display: flex;
   justify-content: space-between;
@@ -463,6 +508,29 @@
 
 .prompt-bar[data-max] .prompt-bar__effort-thumb {
   background: var(--pb-spark);
+}
+
+/* Liquid glass composer: keep the app's dark/light surface but add the
+   engine's drifting highlight and stronger refraction. */
+.liquid-glass.prompt-bar {
+  background:
+    linear-gradient(135deg,
+      rgba(255, 255, 255, 0.94) 0%,
+      rgba(255, 255, 255, 0.66) 42%,
+      rgba(255, 255, 255, 0.92) 100%),
+    var(--pb-bg);
+  background-size: 220% 220%;
+  border-color: rgba(255, 255, 255, 0.62);
+  animation: liquid-drift 16s ease-in-out infinite;
+}
+.dark .liquid-glass.prompt-bar {
+  background:
+    linear-gradient(135deg,
+      rgba(255, 255, 255, 0.14) 0%,
+      rgba(255, 255, 255, 0.05) 42%,
+      rgba(255, 255, 255, 0.15) 100%),
+    var(--pb-bg);
+  border-color: rgba(255, 255, 255, 0.16);
 }
 
 .prompt-bar__eq {

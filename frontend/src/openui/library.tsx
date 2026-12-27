@@ -724,7 +724,12 @@ const Markdown = defineComponent({
     const text = props.content?.trim() ? props.content : ctx.text;
     if (!text) return null;
     return (
-      <MarkdownRenderer content={text} onOpenArtifact={ctx.onOpenArtifact} streaming={ctx.streaming} />
+      <MarkdownRenderer
+        content={text}
+        onOpenArtifact={ctx.onOpenArtifact}
+        streaming={ctx.streaming}
+        animateSentences={!!ctx.streaming}
+      />
     );
   },
 });

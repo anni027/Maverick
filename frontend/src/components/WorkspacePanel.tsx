@@ -72,7 +72,7 @@ export default function WorkspacePanel({ sessionId, onClose }: WorkspacePanelPro
   };
 
   return (
-    <aside className="mv-workspace-card">
+    <aside className="mv-workspace-card liquid-glass">
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 16px 10px' }}>
         <div style={{ minWidth: 0 }}>
           <div style={{ fontWeight: 650, fontSize: '13.5px', letterSpacing: '-0.01em' }}>Workspace</div>

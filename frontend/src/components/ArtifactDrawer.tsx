@@ -114,6 +114,7 @@ export default function ArtifactDrawer({ artifacts, activeId, onSelect, onClose,
 
   return (
     <div
+      className="liquid-glass liquid-glass--strong"
       style={{
         position: 'fixed',
         top: 14,
@@ -122,12 +123,7 @@ export default function ArtifactDrawer({ artifacts, activeId, onSelect, onClose,
         width: `${width}px`,
         maxWidth: 'calc(100vw - 100px)',
         zIndex: 60,
-        background: 'var(--surface)',
-        backdropFilter: 'blur(24px) saturate(1.15)',
-        WebkitBackdropFilter: 'blur(24px) saturate(1.15)',
-        border: '1px solid rgba(255,255,255,0.55)',
         borderRadius: '26px',
-        boxShadow: '0 32px 64px -32px rgba(0,0,0,0.40)',
         display: 'flex',
         flexDirection: 'column',
         overflow: 'hidden',

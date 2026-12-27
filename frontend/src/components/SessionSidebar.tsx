@@ -10,7 +10,7 @@ interface SessionSidebarProps {
   onSelect: (id: string) => void;
   onNew: () => void;
   onDelete: (id: string) => void;
-  onRename: (oldId: string, newId: string) => void;
+  onRenameTitle: (id: string, title: string) => void;
   onOpenSettings: () => void;
   onToggleSidebar: () => void;
   onToggleWorkspace?: () => void;
@@ -50,7 +50,7 @@ export default function SessionSidebar({
   onSelect,
   onNew,
   onDelete,
-  onRename,
+  onRenameTitle,
   onOpenSettings,
   onToggleSidebar,
   onToggleWorkspace,
@@ -72,15 +72,16 @@ export default function SessionSidebar({
     e.stopPropagation();
     setConfirmDeleteId(null);
     setEditingId(id);
-    setEditName(id);
+    // Edit the display title, not the immutable session id.
+    setEditName(titles?.[id] || id);
   };
 
   const handleSaveRename = (e?: React.MouseEvent | React.FormEvent) => {
     if (e) e.stopPropagation();
     if (!editingId) return;
-    const trimmed = editName.trim();
-    if (trimmed && trimmed !== editingId) {
-      onRename(editingId, trimmed);
+    const trimmed = editName.trim().slice(0, 120);
+    if (trimmed && trimmed !== (titles?.[editingId] || editingId)) {
+      onRenameTitle(editingId, trimmed);
     }
     setEditingId(null);
   };
@@ -156,7 +157,7 @@ export default function SessionSidebar({
           />
           <button
             onClick={handleSaveRename}
-            title="Save name"
+            title="Save title"
             style={{
               padding: '4px',
               background: 'transparent',
@@ -253,6 +254,7 @@ export default function SessionSidebar({
         <button
           type="button"
           onClick={() => onSelect(id)}
+          onDoubleClick={e => handleStartRename(e, id)}
           aria-current={selected ? 'true' : undefined}
           className="session-row"
           style={{
@@ -272,9 +274,10 @@ export default function SessionSidebar({
             // Reserve room for the hover-only rename/delete actions overlay.
             paddingRight: '58px',
           }}
+          title={`Double-click to rename title\nID: ${id}`}
         >
           <span
-            title={titles?.[id] || id}
+            title={titles?.[id] ? `${titles[id]}\nID: ${id}` : id}
             style={{
               fontSize: '13px',
               whiteSpace: 'nowrap',

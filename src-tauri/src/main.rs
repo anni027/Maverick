@@ -38,6 +38,7 @@ fn main() -> anyhow::Result<()> {
             maverick_backend::commands::email_send,
             maverick_backend::commands::list_sessions,
             maverick_backend::commands::list_session_titles,
+            maverick_backend::commands::set_session_title,
             maverick_backend::commands::delete_session,
             maverick_backend::commands::rename_session,
             maverick_backend::commands::get_session_messages,
