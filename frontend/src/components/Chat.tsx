@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
-import { Message, AgentEventType, Artifact, PendingBatch, SubagentRunState, UiConfig, ProviderInfo, ReasoningProfile, ModelPreset } from '../types';
+import { Message, AgentEventType, AgentFileEvent, Artifact, PendingBatch, SubagentRunState, UiConfig, ProviderInfo, ReasoningProfile, ModelPreset } from '../types';
+import { recordAgentFile } from '../agentFiles';
 import { artifactLanguageForPath } from '../types';
 import { type RunStatusData } from './RunStatusBar';
 import ApertureLogo from './ApertureLogo';
@@ -205,9 +206,11 @@ interface ChatProps {
   setActiveArtifactId: React.Dispatch<React.SetStateAction<string | null>>;
   artifactOpen: boolean;
   setArtifactOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  /** Mirror live subagent runs up to App so the right dock can show them. */
+  onSubagentRunsChange?: (runs: SubagentRunState[]) => void;
 }
 
-export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvider, onProviderChange, presets = [], onApplyPreset, onSavePresetRequest, onEffortChange, presetEffort, onRunStatus, onMessageSent, artifacts, setArtifacts, activeArtifactId: _activeArtifactId, setActiveArtifactId, artifactOpen, setArtifactOpen }: ChatProps) {
+export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvider, onProviderChange, presets = [], onApplyPreset, onSavePresetRequest, onEffortChange, presetEffort, onRunStatus, onMessageSent, artifacts, setArtifacts, activeArtifactId: _activeArtifactId, setActiveArtifactId, artifactOpen, setArtifactOpen, onSubagentRunsChange }: ChatProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -438,6 +441,12 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   // Live refresh: the agent rewrote `path` — reload every tracked artifact
   // for it so an open preview never goes stale. Failures keep the old copy
   // (file deleted/moved mid-run).
+  /** Tell the right-dock Workspace panel which agent created/modified `path`. */
+  const notifyAgentFile = (path: string, agent: string) => {
+    const detail: AgentFileEvent = { path, agent, sessionId, at: Date.now() };
+    recordAgentFile(detail);
+    window.dispatchEvent(new CustomEvent<AgentFileEvent>('maverick:agent-file', { detail }));
+  };
   const refreshFileArtifacts = async (path: string) => {
     // Let the Workspace file list pick up newly created/modified files live.
     window.dispatchEvent(new CustomEvent('maverick:workspace-refresh'));
@@ -511,9 +520,16 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   const [pendingQuestions, setPendingQuestions] = useState<PendingBatch[]>([]);
   // Active & completed Subagents v2 runs for the visible session, keyed by `event.id`.
   const [subagentRuns, setSubagentRuns] = useState<SubagentRunState[]>([]);
+  const subagentRunsRef = useRef<SubagentRunState[]>([]);
+  subagentRunsRef.current = subagentRuns;
   useEffect(() => {
     setSubagentRuns([]);
   }, [sessionId]);
+  // Share runs upward so the right dock's orchestration panel can show live
+  // slots, token usage and limits for the same session.
+  useEffect(() => {
+    onSubagentRunsChange?.(subagentRuns);
+  }, [subagentRuns, onSubagentRunsChange]);
   const [answeringIds, setAnsweringIds] = useState<Record<string, boolean>>({});
   useEffect(() => {
     invoke<PendingBatch[]>('get_pending_questions', { session_id: sessionId })
@@ -1067,7 +1083,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
             const m = event.output.match(/Successfully wrote \d+ bytes to (.+?)\s*$/);
             if (m) p = m[1].trim();
           }
-          if (p) { refreshFileArtifacts(p); maybeAutoOpenArtifact(p); }
+          if (p) { refreshFileArtifacts(p); maybeAutoOpenArtifact(p); notifyAgentFile(p, 'main'); }
         }
         touchStatus({ lastTool: event.name });
         break;
@@ -1173,8 +1189,24 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
           if (p) {
             refreshFileArtifacts(p);
             maybeAutoOpenArtifact(p);
+            const run = subagentRunsRef.current.find(r => r.id === event.id);
+            notifyAgentFile(p, run?.agent ?? 'subagent');
           }
         }
+        break;
+      case 'SubagentUsage':
+        setSubagentRuns(prev =>
+          prev.map(r =>
+            r.id === event.id
+              ? {
+                  ...r,
+                  totalTokens: event.total_tokens,
+                  costUsd: event.cost_usd,
+                  turnsUsed: Math.max(r.turnsUsed, event.turn),
+                }
+              : r,
+          ),
+        );
         break;
       case 'SubagentCompleted':
         setSubagentRuns(prev =>
@@ -1204,6 +1236,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
                   error: event.error,
                   turnsUsed: event.turns_used,
                   costUsd: event.cost_usd,
+                  totalTokens: event.total_tokens ?? r.totalTokens,
                   durationMs: event.duration_ms,
                 }
               : r,

@@ -43,13 +43,14 @@ Status colors are desaturated (muted red/green) for legibility only.
 
 ## Elements & Interaction
 
-1. **Shell**: `.mv-shell` flex row with 14px gutters. Sidebar card, 56px frosted header, chat card, optional 300px workspace card.
+1. **Shell**: `.mv-shell` flex row with 14px gutters. Sidebar card, 56px frosted header, chat card, optional 300px right dock (collapsed preview card + segmented Workspace / Agents tabs).
 2. **Sidebar**: brand lockup, black "New chat" pill, quick nav (Workspace toggle, Settings), grouped history, footer identity card.
 3. **Header**: model/preset badge left, centered session title, workspace toggle + new chat + settings right.
 4. **Messages**: user bubble right with black avatar; assistant left with logo avatar and inverted black bubble.
-5. **Workspace panel**: session workspace path, breadcrumb navigation, folders-first file list with sizes.
-6. **Composer**: frosted pill with attachment chips, model/effort chips, plus menu, black circular send.
-7. **Settings**: floating frosted panel with black active tab pills.
+5. **Workspace tab**: editable workspace path/git URL field (local paths, `file://`, `~/…`, or shallow-cloned git URLs), recent workspaces, breadcrumb navigation, folders-first file list with sizes, and a "Created by agents" list fed by main/subagent writes (click a previewable file to open it).
+6. **Agents tab (orchestration)**: global concurrent-subagent stepper (1–8) with live slot meter, session token/cost totals, live/completed run cards (turns, tokens vs cap, cost, duration), and per-agent cards with an enable switch plus model selection, reasoning effort, max turns, max tokens, and max parallel overrides. Persists to `[orchestration]` in `config.toml`.
+7. **Composer**: frosted pill with attachment chips, model/effort chips, plus menu, black circular send.
+8. **Settings**: floating frosted panel with black active tab pills; the Agents tab shows the effective profile limits (read-only) and points to the dock's Agents tab for editing.
 
 ## Motion
 
@@ -62,4 +63,13 @@ Status colors are desaturated (muted red/green) for legibility only.
 - **Sentence streaming**: assistant prose reveals complete sentences only. `StreamSentences.tsx` splits the stream at terminal punctuation (outside inline code) and renders each sentence as `.mv-sentence` with a 460ms blur/fade-in; the forming tail is held back so the transcript never writes word by word. The settled render switches to full Markdown.
 - **Session titles**: titles are independent of immutable session ids. `set_session_title` updates the title map; the sidebar pencil (or double-click) renames the title and keeps the id/history directory intact.
 - **Thinking level stepper**: the composer's thinking menu adds −/plus stepper controls alongside the slider, with live level label and disabled bounds.
-- **Liquid glass engine**: `LiquidGlass.tsx` plus `.liquid-glass` in `index.css` — 30px blur/saturate, drifting 240% gradient, bright hairline edge, inner highlights, optional specular sweep. Applied to the sidebar, header, chat card, workspace panel, composer, and artifact drawer. Strictly monochrome.
+- **Liquid glass engine**: `LiquidGlass.tsx` plus `.liquid-glass` in `index.css` — 30px blur/saturate, drifting 240% gradient, bright hairline edge, inner highlights, optional specular sweep. Applied to the sidebar, header, chat card, workspace and orchestration panels, composer, and artifact drawer. Strictly monochrome.
+
+## Subagent Orchestration (right dock)
+
+- **Live events**: `SubagentStarted` → `SubagentProgress` → `SubagentUsage` (cumulative per child) → `SubagentCompleted` / `SubagentFailed` (both carry `total_tokens`). `Chat.tsx` mirrors runs to `App.tsx`, which feeds `RightDock.tsx` → `OrchestrationPanel.tsx`; the Agents tab shows a running-count badge.
+- **Global cap**: `max_concurrent_subagents` (1–8, default 4) bounds the scheduler semaphore; per-profile `max_concurrent` caps are acquired before the global permit.
+- **Per-agent overrides** (`[orchestration.agents.<name>]`): `model`, `reasoning_effort`, `max_turns`, `max_tokens`, `max_concurrent`, `enabled`. `enabled = false` hides the profile from delegation specs and refuses explicit delegation.
+- **Enforcement**: child reasoning effort is applied at spawn; `max_tokens` is checked after every provider turn (bails with a token-cap summary); profile model overrides resolve in `available_profiles()`.
+- **Workspace URL/path**: `resolve_workspace_input` in `workspaces.rs` normalizes `file://`, `~/…`, and quoted paths locally, and shallow-clones git URLs into `<app_data>/workspaces/<repo>-<hash>` (reused on later picks) with a 180s timeout.
+- **Agent files**: `notifyAgentFile` in `Chat.tsx` records main-agent and subagent writes into `src/agentFiles.ts` (session-scoped, deduped by path) and dispatches `maverick:agent-file`; `WorkspacePanel.tsx` renders the "Created by agents" list and clears it when the workspace changes.

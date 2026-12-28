@@ -112,6 +112,16 @@ pub enum AgentEvent {
         label: String,
         detail: String,
     },
+    /// Live token/cost telemetry from a running child subagent (cumulative for
+    /// that child only). Emitted after every provider turn that reports usage.
+    SubagentUsage {
+        id: String,
+        turn: u32,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+        cost_usd: f64,
+    },
     /// A child subagent completed and returned its compact summary.
     SubagentCompleted {
         id: String,
@@ -129,6 +139,7 @@ pub enum AgentEvent {
         error: String,
         turns_used: u32,
         cost_usd: f64,
+        total_tokens: u64,
         duration_ms: u64,
     },
 }
@@ -238,6 +249,17 @@ impl AgentEventSink for PrintSink {
                 ..
             } => {
                 println!("[subagent {id} t{turn}] {kind}: {label}");
+            }
+            AgentEvent::SubagentUsage {
+                id,
+                turn,
+                total_tokens,
+                cost_usd,
+                ..
+            } => {
+                println!(
+                    "[subagent {id} t{turn}] usage: {total_tokens} tokens (${cost_usd:.4})"
+                );
             }
             AgentEvent::SubagentCompleted {
                 id,

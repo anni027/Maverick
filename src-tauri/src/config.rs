@@ -64,6 +64,9 @@ pub struct MaverickConfig {
     /// existing installs keep working unchanged.
     #[serde(default)]
     pub workspace_access: WorkspaceAccess,
+    /// Subagent orchestration: global concurrency cap + per-profile limits.
+    #[serde(default)]
+    pub orchestration: OrchestrationConfig,
 }
 
 /// How far the agent's file and shell tools may reach.
@@ -267,6 +270,58 @@ impl Default for InteractionConfig {
     fn default() -> Self {
         Self {
             ask_user_enabled: true,
+        }
+    }
+}
+
+/// Upper bound for the global subagent concurrency budget.
+pub const MAX_ORCHESTRATION_CONCURRENCY: usize = 8;
+
+/// Per-agent override applied on top of a `.maverick/agents/*.md` or built-in
+/// profile. Every field is optional: `None` inherits the profile default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentOverride {
+    /// Model id override. `None` keeps the profile's own model / parent model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort override (`none`…`max`). `None` inherits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Hard turn cap for this profile (clamped to 1..=SUBAGENT_BUDGET_TURNS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    /// Token cap for one child run (cumulative child tokens; `None` = uncapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    /// Maximum concurrent runs for this profile (capped by global concurrency).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<usize>,
+    /// When `false` the profile is hidden from the orchestrator and refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+fn default_max_concurrent_subagents() -> usize {
+    crate::subagents::MAX_CONCURRENT_SUBAGENTS
+}
+
+/// Subagent orchestration policy persisted in `config.toml`.
+///
+/// Legacy configs without `[orchestration]` deserialize to the historical
+/// defaults (4 concurrent subagents, no per-agent overrides).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OrchestrationConfig {
+    #[serde(default = "default_max_concurrent_subagents")]
+    pub max_concurrent_subagents: usize,
+    #[serde(default)]
+    pub agents: HashMap<String, AgentOverride>,
+}
+
+impl Default for OrchestrationConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_subagents: default_max_concurrent_subagents(),
+            agents: HashMap::new(),
         }
     }
 }
@@ -955,6 +1010,59 @@ impl ConfigManager {
         self.persist().await
     }
 
+    /// Get subagent orchestration policy (global concurrency + per-agent
+    /// overrides).
+    pub async fn orchestration_config(&self) -> OrchestrationConfig {
+        self.config.read().await.orchestration.clone()
+    }
+
+    /// Set subagent orchestration policy and persist. Values are sanitized:
+    /// concurrency clamped to `1..=MAX_ORCHESTRATION_CONCURRENCY`, per-agent
+    /// turns clamped to `1..=SUBAGENT_BUDGET_TURNS`, empty strings dropped,
+    /// and empty override entries removed.
+    pub async fn set_orchestration_config(
+        &self,
+        orchestration: OrchestrationConfig,
+    ) -> Result<OrchestrationConfig> {
+        let mut cleaned = HashMap::new();
+        for (name, mut ov) in orchestration.agents {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            ov.model = ov
+                .model
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            ov.reasoning_effort = ov
+                .reasoning_effort
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            ov.max_turns = ov
+                .max_turns
+                .map(|n| n.clamp(1, crate::subagents::SUBAGENT_BUDGET_TURNS));
+            ov.max_tokens = ov.max_tokens.map(|n| n.max(1));
+            ov.max_concurrent = ov
+                .max_concurrent
+                .map(|n| n.clamp(1, MAX_ORCHESTRATION_CONCURRENCY));
+            if ov != AgentOverride::default() {
+                cleaned.insert(name, ov);
+            }
+        }
+        let sanitized = OrchestrationConfig {
+            max_concurrent_subagents: orchestration
+                .max_concurrent_subagents
+                .clamp(1, MAX_ORCHESTRATION_CONCURRENCY),
+            agents: cleaned,
+        };
+        {
+            let mut guard = self.config.write().await;
+            guard.orchestration = sanitized.clone();
+        }
+        self.persist().await?;
+        Ok(sanitized)
+    }
+
     /// Get unified-memory config.
     pub async fn memory_config(&self) -> MemoryConfig {
         self.config.read().await.memory.clone()
@@ -1022,6 +1130,7 @@ impl ConfigManager {
             budget: config.budget.clone(),
             memory: config.memory.clone(),
             interaction: config.interaction.clone(),
+            orchestration: config.orchestration.clone(),
             email: EmailStatus {
                 enabled: config.email.enabled,
                 connected: !config.email.refresh_token.trim().is_empty(),
@@ -1056,6 +1165,8 @@ pub struct ConfigSnapshot {
     pub memory: MemoryConfig,
     #[serde(default)]
     pub interaction: InteractionConfig,
+    #[serde(default)]
+    pub orchestration: OrchestrationConfig,
     #[serde(default)]
     pub email: EmailStatus,
 }
@@ -1242,6 +1353,71 @@ theme = "dark"
             assert_eq!(presets.len(), 1);
             assert_eq!(presets[0].id, "live");
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_without_orchestration_uses_defaults() {
+        let toml = "default_provider = \"openai\"\n";
+        let config: MaverickConfig = toml::from_str(toml).expect("legacy config parses");
+        assert_eq!(
+            config.orchestration.max_concurrent_subagents,
+            crate::subagents::MAX_CONCURRENT_SUBAGENTS
+        );
+        assert!(config.orchestration.agents.is_empty());
+    }
+
+    #[test]
+    fn orchestration_config_sanitizes_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "maverick-orchestration-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = ConfigManager::new(dir.clone()).expect("manager loads");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let saved = rt.block_on(async {
+            let mut agents = HashMap::new();
+            agents.insert(
+                " coder ".to_string(),
+                AgentOverride {
+                    model: Some("   ".into()),
+                    reasoning_effort: Some(" HIGH ".into()),
+                    max_turns: Some(99),
+                    max_tokens: Some(0),
+                    max_concurrent: Some(100),
+                    enabled: Some(false),
+                },
+            );
+            agents.insert("   ".to_string(), AgentOverride::default());
+            manager
+                .set_orchestration_config(OrchestrationConfig {
+                    max_concurrent_subagents: 0,
+                    agents,
+                })
+                .await
+                .expect("saved")
+        });
+        assert_eq!(saved.max_concurrent_subagents, 1);
+        assert_eq!(saved.agents.len(), 1);
+        let ov = saved.agents.get("coder").expect("trimmed key");
+        assert_eq!(ov.model, None);
+        assert_eq!(ov.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(ov.max_turns, Some(crate::subagents::SUBAGENT_BUDGET_TURNS));
+        assert_eq!(ov.max_tokens, Some(1));
+        assert_eq!(ov.max_concurrent, Some(MAX_ORCHESTRATION_CONCURRENCY));
+        assert_eq!(ov.enabled, Some(false));
+
+        // Survives a fresh manager reload from disk.
+        let reloaded = ConfigManager::new(dir.clone()).expect("reload");
+        assert_eq!(
+            rt.block_on(reloaded.orchestration_config()),
+            saved
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

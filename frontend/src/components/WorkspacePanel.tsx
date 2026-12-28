@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
+import type { AgentFileEvent } from '../types';
+import { clearAgentFiles, getAgentFiles, subscribeAgentFiles } from '../agentFiles';
 import { ChevronIcon, FileIcon, FolderIcon, PanelIcon } from './icons';
 
 export interface WorkspaceEntry {
@@ -16,6 +18,8 @@ interface WorkspacePanelProps {
   docked?: boolean;
 }
 
+const PREVIEWABLE = /\.(html?|htm|svg|md|markdown)$/i;
+
 function fmtBytes(n?: number | null): string {
   if (n == null) return '';
   if (n < 1024) return `${n} B`;
@@ -23,14 +27,37 @@ function fmtBytes(n?: number | null): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/// Right-hand workspace panel: session workspace root + navigable file tree.
+function normPath(p: string): string {
+  return p.replace(/\\/g, '/');
+}
+
+function baseName(p: string): string {
+  const parts = normPath(p).replace(/\/+$/, '').split('/');
+  return parts[parts.length - 1] || p;
+}
+
+function relativeTo(root: string, p: string): string {
+  const n = normPath(p);
+  const r = normPath(root).replace(/\/+$/, '');
+  if (r && n.toLowerCase().startsWith(r.toLowerCase() + '/')) {
+    return n.slice(r.length + 1);
+  }
+  return n;
+}
+
+/// Right-hand workspace panel: editable workspace URL/path, recents, a
+/// navigable file tree, and files created by the agent or subagents.
 export default function WorkspacePanel({ sessionId, onClose, docked = false }: WorkspacePanelProps) {
   const [root, setRoot] = useState('');
   const [cwd, setCwd] = useState('');
   const [entries, setEntries] = useState<WorkspaceEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [choosing, setChoosing] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [input, setInput] = useState('');
+  const [recents, setRecents] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [agentFiles, setAgentFiles] = useState<AgentFileEvent[]>(() => getAgentFiles(sessionId));
 
   const load = useCallback(async (path: string) => {
     setLoading(true);
@@ -52,8 +79,18 @@ export default function WorkspacePanel({ sessionId, onClose, docked = false }: W
     }
   }, [sessionId]);
 
+  const loadRecents = useCallback(async () => {
+    try {
+      const list = await invoke<string[]>('list_recent_workspaces');
+      setRecents(Array.isArray(list) ? list : []);
+    } catch {
+      setRecents([]);
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
+    void loadRecents();
     (async () => {
       try {
         const info = await invoke<{ path: string; is_default: boolean }>('get_session_workspace', {
@@ -66,7 +103,15 @@ export default function WorkspacePanel({ sessionId, onClose, docked = false }: W
       if (!cancelled) void load('');
     })();
     return () => { cancelled = true; };
-  }, [sessionId, load]);
+  }, [sessionId, load, loadRecents]);
+
+  // Agent-created files stream in from the shared per-session store, so a
+  // write that lands while the dock is hidden still appears on reopen.
+  useEffect(() => {
+    const sync = () => setAgentFiles(getAgentFiles(sessionId));
+    sync();
+    return subscribeAgentFiles(sync);
+  }, [sessionId]);
 
   // Auto-refresh the file tree when the agent writes or modifies files.
   useEffect(() => {
@@ -81,9 +126,43 @@ export default function WorkspacePanel({ sessionId, onClose, docked = false }: W
     void load(parent);
   };
 
+  /** Accept local paths, `file://` URLs, `~/…`, or remote git URLs. */
+  const applyWorkspace = async (raw: string) => {
+    const value = raw.trim();
+    if (!value || applying) return;
+    setApplying(true);
+    setError(null);
+    try {
+      let resolved: string | null = null;
+      if (sessionId) {
+        resolved = await invoke<string | null>('set_session_workspace', {
+          session_id: sessionId,
+          path: value,
+        });
+        if (!resolved) {
+          const info = await invoke<{ path: string; is_default: boolean }>('get_session_workspace', {
+            session_id: sessionId,
+          });
+          resolved = info.path;
+        }
+      } else {
+        resolved = await invoke<string | null>('set_default_workspace', { path: value });
+      }
+      if (resolved) setRoot(resolved);
+      setInput('');
+      setCwd('');
+      clearAgentFiles(sessionId);
+      await load('');
+      void loadRecents();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setApplying(false);
+    }
+  };
+
   const chooseWorkspace = async () => {
     setChoosing(true);
-    setError(null);
     try {
       const selected = await open({
         directory: true,
@@ -91,17 +170,7 @@ export default function WorkspacePanel({ sessionId, onClose, docked = false }: W
         defaultPath: root || undefined,
       });
       if (typeof selected !== 'string' || !selected.trim()) return;
-      if (sessionId) {
-        await invoke('set_session_workspace', { session_id: sessionId, path: selected });
-        const info = await invoke<{ path: string; is_default: boolean }>('get_session_workspace', {
-          session_id: sessionId,
-        });
-        setRoot(info.path);
-      } else {
-        const d = await invoke<string | null>('set_default_workspace', { path: selected });
-        if (d) setRoot(d);
-      }
-      await load('');
+      await applyWorkspace(selected);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -109,9 +178,14 @@ export default function WorkspacePanel({ sessionId, onClose, docked = false }: W
     }
   };
 
+  const shownRecents = useMemo(
+    () => recents.filter(p => normPath(p).toLowerCase() !== normPath(root).toLowerCase()).slice(0, 4),
+    [recents, root],
+  );
+
   return (
-<aside className={`mv-workspace-card liquid-glass${docked ? ' mv-workspace-card--docked' : ''}`}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 16px 10px' }}>
+    <aside className={`mv-workspace-card liquid-glass${docked ? ' mv-workspace-card--docked' : ''}`}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 16px 8px' }}>
         <div style={{ minWidth: 0 }}>
           <div style={{ fontWeight: 650, fontSize: '13.5px', letterSpacing: '-0.01em' }}>Workspace</div>
           <div
@@ -127,7 +201,7 @@ export default function WorkspacePanel({ sessionId, onClose, docked = false }: W
             type="button"
             className="btn-ghost btn-ico"
             onClick={() => void chooseWorkspace()}
-            disabled={choosing}
+            disabled={choosing || applying}
             aria-label="Choose workspace folder"
             title="Choose workspace folder…"
             style={{ padding: '6px', color: 'var(--muted)' }}
@@ -160,8 +234,58 @@ export default function WorkspacePanel({ sessionId, onClose, docked = false }: W
         </div>
       </div>
 
+      {/* Editable workspace URL / path */}
+      <form
+        className="mv-ws-pick"
+        onSubmit={e => {
+          e.preventDefault();
+          void applyWorkspace(input);
+        }}
+      >
+        <input
+          className="mv-ws-input mono"
+          value={input}
+          onChange={e => setInput(e.target.value)}
+          placeholder="Paste path or git URL…"
+          aria-label="Workspace path or git URL"
+          title="Local folder, file:// URL, ~/path, or git https/ssh URL (cloned on first use)"
+          disabled={applying}
+          spellCheck={false}
+          autoComplete="off"
+        />
+        <button
+          type="submit"
+          className="mv-ws-apply mono"
+          disabled={applying || !input.trim()}
+          title="Use this workspace"
+        >
+          {applying ? '…' : 'Set'}
+        </button>
+      </form>
+      {applying && (
+        <div className="mv-ws-applying mono">Resolving workspace… cloning git URLs on first use</div>
+      )}
+
+      {shownRecents.length > 0 && (
+        <div className="mv-ws-recents" aria-label="Recent workspaces">
+          <span className="mono mv-ws-recents-label">Recent</span>
+          {shownRecents.map(p => (
+            <button
+              key={p}
+              type="button"
+              className="mv-ws-recent mono"
+              title={p}
+              onClick={() => void applyWorkspace(p)}
+              disabled={applying}
+            >
+              {baseName(p)}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Breadcrumb */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '0 12px 10px', flexWrap: 'wrap' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '6px 12px 8px', flexWrap: 'wrap' }}>
         <button
           type="button"
           onClick={() => void load('')}
@@ -188,6 +312,56 @@ export default function WorkspacePanel({ sessionId, onClose, docked = false }: W
       </div>
 
       <div style={{ flex: 1, overflowY: 'auto', padding: '0 10px 14px' }}>
+        {error && (
+          <div className="mono" style={{ padding: '10px', fontSize: '11px', color: 'var(--error)', lineHeight: 1.5, wordBreak: 'break-word' }}>{error}</div>
+        )}
+
+        {agentFiles.length > 0 && (
+          <div className="mv-ws-agent-files">
+            <div className="mv-ws-section-head mono">
+              <span>Created by agents</span>
+              <span className="mv-ws-count">{agentFiles.length}</span>
+            </div>
+            {agentFiles.map(f => {
+              const rel = relativeTo(root, f.path);
+              const name = rel.split('/').pop() || baseName(f.path);
+              const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+              const previewable = PREVIEWABLE.test(name);
+              return (
+                <button
+                  key={f.path}
+                  type="button"
+                  className="mv-ws-row mv-ws-agent-row"
+                  title={previewable ? `Preview ${f.path}` : f.path}
+                  onClick={() => {
+                    if (previewable) {
+                      window.dispatchEvent(new CustomEvent('maverick:preview-file', { detail: { path: f.path } }));
+                    }
+                  }}
+                  style={{ cursor: previewable ? 'pointer' : 'default' }}
+                >
+                  <span style={{ color: 'var(--faint)', display: 'inline-flex', flexShrink: 0 }}>
+                    <FileIcon size={14} />
+                  </span>
+                  <span className="mv-ws-agent-info">
+                    <span className="mv-ws-agent-name">{name}</span>
+                    <span className="mono mv-ws-agent-meta">
+                      {f.agent}
+                      {dir ? ` · ${dir}` : ''}
+                    </span>
+                  </span>
+                  {previewable && (
+                    <span className="mono" style={{ fontSize: '9.5px', color: 'var(--muted)', flexShrink: 0 }}>
+                      preview
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            <div className="mv-ws-divider" />
+          </div>
+        )}
+
         {cwd && (
           <button type="button" className="mv-ws-row" onClick={goUp}>
             <span style={{ width: 16, display: 'inline-flex', justifyContent: 'center', transform: 'rotate(180deg)' }}>
@@ -198,9 +372,6 @@ export default function WorkspacePanel({ sessionId, onClose, docked = false }: W
         )}
         {loading && entries.length === 0 && (
           <div className="mono" style={{ padding: '18px 10px', fontSize: '11px', color: 'var(--muted)' }}>Loading…</div>
-        )}
-        {error && (
-          <div className="mono" style={{ padding: '12px 10px', fontSize: '11px', color: 'var(--error)', lineHeight: 1.5 }}>{error}</div>
         )}
         {!loading && !error && entries.length === 0 && (
           <div style={{ padding: '26px 12px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
@@ -222,7 +393,7 @@ export default function WorkspacePanel({ sessionId, onClose, docked = false }: W
           </div>
         )}
         {entries.map(entry => {
-          const previewable = !entry.is_dir && /\.(html?|svg|md|markdown)$/i.test(entry.name);
+          const previewable = !entry.is_dir && PREVIEWABLE.test(entry.name);
           return (
             <button
               key={entry.path}

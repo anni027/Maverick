@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Artifact } from '../types';
+import type { Artifact, ProviderInfo, SubagentRunState } from '../types';
 import ArtifactDrawer from './ArtifactDrawer';
+import OrchestrationPanel from './OrchestrationPanel';
 import WorkspacePanel from './WorkspacePanel';
 
 interface RightDockProps {
@@ -8,6 +9,8 @@ interface RightDockProps {
   artifacts: Artifact[];
   activeArtifactId: string | null;
   artifactOpen: boolean;
+  subagentRuns: SubagentRunState[];
+  providers: ProviderInfo[];
   onSelectArtifact: (id: string) => void;
   onCloseTab: (id: string) => void;
   onOpenPreview: () => void;
@@ -16,21 +19,25 @@ interface RightDockProps {
   onCloseDock: () => void;
 }
 
+type DockTab = 'workspace' | 'agents';
 const DOCK_DEFAULT_WIDTH = 300;
 const DOCK_EXPANDED_WIDTH_STORAGE = 'maverick.dockExpandedWidth';
 const PREVIEW_SPLIT_STORAGE = 'maverick.previewSplitPct';
+const DOCK_TAB_STORAGE = 'maverick.dockTab';
 
 /**
- * Unified right-hand dock: Preview card stacked directly above the Workspace
- * file browser. Stays compact (a slim 44px bar above Workspace) when idle, and
- * smoothly grows wider & taller when a file, web app, or game is created or
- * opened for preview.
+ * Unified right-hand dock: Preview card stacked above switchable Workspace
+ * (files + agent-created files) and Agents (subagent orchestration, limits,
+ * usage) sections. Stays compact when idle, and smoothly grows when a file,
+ * web app, or game is opened for preview.
  */
 export default function RightDock({
   sessionId,
   artifacts,
   activeArtifactId,
   artifactOpen,
+  subagentRuns,
+  providers,
   onSelectArtifact,
   onCloseTab,
   onOpenPreview,
@@ -41,6 +48,22 @@ export default function RightDock({
   const active = artifacts.find(a => a.id === activeArtifactId) ?? artifacts[artifacts.length - 1] ?? null;
   const isExpanded = artifactOpen && !!active;
   const [maximized, setMaximized] = useState(false);
+
+  const [tab, setTab] = useState<DockTab>(() => {
+    try {
+      return localStorage.getItem(DOCK_TAB_STORAGE) === 'agents' ? 'agents' : 'workspace';
+    } catch {
+      return 'workspace';
+    }
+  });
+  const selectTab = (next: DockTab) => {
+    setTab(next);
+    try {
+      localStorage.setItem(DOCK_TAB_STORAGE, next);
+    } catch { /* private mode */ }
+  };
+
+  const runningCount = subagentRuns.filter(r => r.status === 'running').length;
 
   // Drop maximize if the preview closes.
   useEffect(() => {
@@ -145,7 +168,7 @@ export default function RightDock({
         />
       )}
 
-      {/* Preview card (always right above Workspace) */}
+      {/* Preview card (always right above the dock tabs) */}
       {isExpanded && active ? (
         <div
           className="mv-preview-card mv-preview-card--expanded"
@@ -232,26 +255,69 @@ export default function RightDock({
         </button>
       )}
 
-      {/* Vertical height divider between Preview and Workspace */}
+      {/* Vertical height divider between Preview and the dock body */}
       {isExpanded && !maximized && (
         <div
           className="mv-dock-resize-y"
           onPointerDown={startResizeY}
-          title="Drag to resize Preview / Workspace split"
+          title="Drag to resize Preview / dock split"
         >
           <span className="mv-dock-resize-y__grip" />
         </div>
       )}
 
-      {/* Workspace file browser below Preview */}
+      {/* Workspace / Agents switch */}
       {!maximized && (
-        <WorkspacePanel
-          docked
-          sessionId={sessionId}
-          onClose={onCloseDock}
-        />
+        <div className="mv-dock-tabs" role="tablist" aria-label="Right dock sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'workspace'}
+            className="mv-dock-tab"
+            data-on={tab === 'workspace' ? '' : undefined}
+            onClick={() => selectTab('workspace')}
+          >
+            Workspace
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'agents'}
+            className="mv-dock-tab"
+            data-on={tab === 'agents' ? '' : undefined}
+            onClick={() => selectTab('agents')}
+          >
+            Agents
+            {runningCount > 0 ? (
+              <span className="mv-dock-tab-badge" data-live="true" title={`${runningCount} running`}>
+                {runningCount}
+              </span>
+            ) : subagentRuns.length > 0 ? (
+              <span className="mv-dock-tab-badge" title={`${subagentRuns.length} runs`}>
+                {subagentRuns.length}
+              </span>
+            ) : null}
+          </button>
+        </div>
+      )}
+
+      {/* Active panel below Preview */}
+      {!maximized && (
+        tab === 'agents' ? (
+          <OrchestrationPanel
+            sessionId={sessionId}
+            runs={subagentRuns}
+            providers={providers}
+            onClose={onCloseDock}
+          />
+        ) : (
+          <WorkspacePanel
+            docked
+            sessionId={sessionId}
+            onClose={onCloseDock}
+          />
+        )
       )}
     </div>
   );
 }
-

@@ -7,6 +7,7 @@
 //! directory); stale entries self-drop on read.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -14,6 +15,154 @@ use serde::{Deserialize, Serialize};
 
 const WORKSPACES_FILE: &str = "session_workspaces.json";
 const MAX_RECENT: usize = 8;
+
+/// Normalize a user-typed workspace location: trims whitespace/quotes, expands
+/// `~/…` against the home directory, and converts `file://` URLs to local
+/// paths (percent-decoded; `/C:/…` drive form on Windows). Plain paths pass
+/// through untouched; remote git URLs are handled by
+/// [`resolve_workspace_input`].
+pub fn normalize_workspace_input(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        let rest = &trimmed[7..];
+        let path_part = if let Some(after) = rest.strip_prefix("localhost/") {
+            format!("/{after}")
+        } else if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            // file://server/share/... → UNC-ish //server/share/...
+            format!("//{rest}")
+        };
+        let decoded = urlencoding::decode(&path_part)
+            .map(|c| c.into_owned())
+            .unwrap_or(path_part);
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            let out = decoded[1..].to_string();
+            return if cfg!(windows) {
+                out.replace('/', "\\")
+            } else {
+                out
+            };
+        }
+        if cfg!(windows) && decoded.starts_with("//") {
+            return decoded.replace('/', "\\");
+        }
+        return decoded;
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        if let Some(home) = dirs_next::home_dir() {
+            let rest = trimmed[1..].trim_start_matches(['/', '\\']);
+            if rest.is_empty() {
+                return home.to_string_lossy().into_owned();
+            }
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// True when the input looks like a remote git repository URL (https/http,
+/// ssh, git://, or scp-style `git@host:owner/repo`).
+pub fn looks_like_git_url(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return false;
+    }
+    s.starts_with("git@")
+        || s.starts_with("https://")
+        || s.starts_with("http://")
+        || s.starts_with("ssh://")
+        || s.starts_with("git://")
+        || s.starts_with("git+https://")
+}
+
+fn repo_dir_name(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    let last = trimmed.rsplit(['/', ':']).next().unwrap_or("repo");
+    let last = last.strip_suffix(".git").unwrap_or(last);
+    let clean: String = last
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let clean = clean.trim_matches(['.', '-']).to_string();
+    if clean.is_empty() {
+        "repo".to_string()
+    } else {
+        clean.chars().take(48).collect()
+    }
+}
+
+fn url_short_hash(url: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    format!("{:08x}", hasher.finish() as u32)
+}
+
+/// Resolve a workspace input (local path, `file://` URL, `~/…`, or remote git
+/// URL) to a canonical existing folder.
+///
+/// Local paths are validated as directories. Remote git URLs are shallow-cloned
+/// (reused on subsequent picks) into `<app_data>/workspaces/<repo>-<hash>`.
+pub async fn resolve_workspace_input(app_data_dir: &Path, raw: &str) -> Result<String, String> {
+    let normalized = normalize_workspace_input(raw);
+    if normalized.is_empty() {
+        return Err("workspace path or URL required".to_string());
+    }
+    if looks_like_git_url(&normalized) {
+        let url = normalized
+            .strip_prefix("git+")
+            .unwrap_or(&normalized)
+            .to_string();
+        let base = app_data_dir.join("workspaces");
+        std::fs::create_dir_all(&base).map_err(|e| format!("create workspaces dir: {e}"))?;
+        let dest = base.join(format!("{}-{}", repo_dir_name(&url), url_short_hash(&url)));
+        let dest_str = dest.to_string_lossy().to_string();
+        if !dest.join(".git").is_dir() {
+            // Partial/failed previous clone left a plain dir: clear it first.
+            if dest.exists() {
+                let _ = std::fs::remove_dir_all(&dest);
+            }
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.args(["clone", "--depth", "1", "--", &url, &dest_str]);
+            #[cfg(windows)]
+            {
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(180),
+                cmd.output(),
+            )
+            .await
+            .map_err(|_| format!("git clone timed out for {url}"))?
+            .map_err(|e| format!("failed to run git: {e}"))?;
+            if !output.status.success() {
+                let _ = std::fs::remove_dir_all(&dest);
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let raw_err = if stderr.is_empty() { stdout } else { stderr };
+                let detail: String = raw_err.chars().take(400).collect();
+                return Err(format!("git clone failed for {url}: {detail}"));
+            }
+        }
+        return WorkspaceStore::validate(&dest_str);
+    }
+    WorkspaceStore::validate(&normalized)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct WorkspaceMap {
@@ -188,7 +337,8 @@ impl WorkspaceStore {
         let mut map = self.load();
         let out = match path {
             Some(p) => {
-                let canon = Self::validate(p)?;
+                let normalized = normalize_workspace_input(p);
+                let canon = Self::validate(&normalized)?;
                 map.sessions.insert(session_id.to_string(), canon.clone());
                 Self::touch_recent(&mut map, &canon);
                 Some(canon)
@@ -250,7 +400,8 @@ impl WorkspaceStore {
         let mut map = self.load();
         let out = match path {
             Some(p) => {
-                let canon = Self::validate(p)?;
+                let normalized = normalize_workspace_input(p);
+                let canon = Self::validate(&normalized)?;
                 map.default = Some(canon.clone());
                 Self::touch_recent(&mut map, &canon);
                 Some(canon)
@@ -372,6 +523,27 @@ mod tests {
             std::fs::read_to_string(dir.join(&parked[0])).unwrap(),
             "{ not json"
         );
+    }
+
+    #[test]
+    fn normalize_file_urls_and_detect_git_urls() {
+        assert_eq!(normalize_workspace_input("  /tmp/x  "), "/tmp/x");
+        let file = if cfg!(windows) {
+            "file:///C:/Users/Test%20Dir/proj"
+        } else {
+            "file:///home/me/My%20Proj"
+        };
+        let norm = normalize_workspace_input(file);
+        if cfg!(windows) {
+            assert_eq!(norm, "C:\\Users\\Test Dir\\proj");
+        } else {
+            assert_eq!(norm, "/home/me/My Proj");
+        }
+        assert!(looks_like_git_url("https://github.com/owner/repo.git"));
+        assert!(looks_like_git_url("git@github.com:owner/repo.git"));
+        assert!(!looks_like_git_url("C:\\projects\\repo"));
+        assert!(normalize_workspace_input("~/proj").ends_with("proj"));
+        assert_eq!(normalize_workspace_input(""), "");
     }
 
     #[test]

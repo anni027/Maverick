@@ -43,13 +43,13 @@ use crate::config::{BudgetConfig, MemoryConfig, MemoryScope};
 use crate::memory::{MemoryFileScope, MemoryStore};
 use crate::providers::Provider;
 use crate::subagents::{
-    AgentMode, AgentProfile, MAX_CONCURRENT_SUBAGENTS, PLAN_TASKS_TOOL_NAME, SUBAGENT_MAX_DEPTH,
+    AgentMode, AgentProfile, PLAN_TASKS_TOOL_NAME, SUBAGENT_MAX_DEPTH,
     SUBAGENT_TIMEOUT_SECS, SUBAGENT_TOOL_NAME, SUBAGENTS_BATCH_TOOL_NAME, SubagentArgs,
     SubagentTask, ToolFilter, edit_scopes_conflict, enforce_subagent_scope_paths,
     load_agent_profiles, parse_plan_tasks_args, parse_subagent_batch_args,
-    plan_tasks_tool_spec_with_profiles,
+    plan_tasks_tool_spec_with_profiles_and_limit,
     render_subagent_batch_summary, render_subagent_summary, resolve_profile,
-    subagent_tool_spec_with_profiles, subagents_batch_tool_spec_with_profiles,
+    subagent_tool_spec_with_profiles_and_limit, subagents_batch_tool_spec_with_profiles_and_limit,
 };
 
 // ─── Turn budget (warn → wrap-up → hard ceiling) ─────────────────────────────
@@ -281,6 +281,25 @@ impl AgentEventSink for SubagentEventSink {
                         kind: "tool_done".to_string(),
                         label: name.clone(),
                         detail,
+                    })
+                    .await;
+            }
+            AgentEvent::UsageUpdated {
+                turn,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                cost_usd,
+                ..
+            } => {
+                self.parent
+                    .on_event(AgentEvent::SubagentUsage {
+                        id: self.id.clone(),
+                        turn: *turn,
+                        prompt_tokens: *prompt_tokens,
+                        completion_tokens: *completion_tokens,
+                        total_tokens: *total_tokens,
+                        cost_usd: *cost_usd,
                     })
                     .await;
             }
@@ -530,14 +549,29 @@ impl AgentLoop {
         self
     }
 
-    /// Discover active subagent profiles for this session (local > repo > user > builtin).
+    /// Discover active subagent profiles for this session (local > repo > user >
+    /// builtin), with persisted orchestration overrides (model, effort, turns,
+    /// tokens, concurrency, enabled) applied on top.
     pub async fn available_profiles(&self) -> Vec<AgentProfile> {
         let app_data = self
             .config_manager
             .as_ref()
             .map(|cm| cm.app_data_dir());
         let ws = self.session_workspace.read().await.clone();
-        load_agent_profiles(app_data, ws.as_deref())
+        let mut profiles = load_agent_profiles(app_data, ws.as_deref());
+        if let Some(cm) = &self.config_manager {
+            let orchestration = cm.orchestration_config().await;
+            crate::subagents::apply_orchestration(&mut profiles, &orchestration);
+        }
+        profiles
+    }
+
+    /// Live orchestration policy (global concurrency cap + per-profile limits).
+    async fn orchestration_config(&self) -> crate::config::OrchestrationConfig {
+        match &self.config_manager {
+            Some(manager) => manager.orchestration_config().await,
+            None => crate::config::OrchestrationConfig::default(),
+        }
     }
 
     /// Attach the cross-chat memory store. Without it the memory tools are
@@ -1193,8 +1227,18 @@ impl AgentLoop {
             .collect();
         if self.subagent_depth < SUBAGENT_MAX_DEPTH {
             let profiles = self.available_profiles().await;
-            specs.push(subagent_tool_spec_with_profiles(&profiles));
-            specs.push(subagents_batch_tool_spec_with_profiles(&profiles));
+            let max_concurrent = self
+                .orchestration_config()
+                .await
+                .max_concurrent_subagents;
+            specs.push(subagent_tool_spec_with_profiles_and_limit(
+                &profiles,
+                max_concurrent,
+            ));
+            specs.push(subagents_batch_tool_spec_with_profiles_and_limit(
+                &profiles,
+                max_concurrent,
+            ));
         }
         // Memory tools live on parent loops only, like `subagent`: a child
         // saving directly would double-record once its summary lands, and a
@@ -1242,7 +1286,7 @@ impl AgentLoop {
     ) -> Result<RunOutcome> {
         let budget = self.budget().await;
         let token = self.current_token();
-        self.run_segment(ConversationItem::user(text), sink, 1, None, &budget, &token)
+        self.run_segment(ConversationItem::user(text), sink, 1, None, None, &budget, &token)
             .await
     }
 
@@ -1255,6 +1299,9 @@ impl AgentLoop {
         sink: Arc<dyn AgentEventSink>,
         segment: u32,
         turn_cap: Option<u32>,
+        // Cumulative child token cap (`None` = uncapped). Checked right after
+        // each provider turn so an over-cap child never executes more tools.
+        token_cap: Option<u64>,
         budget: &BudgetConfig,
         token: &CancellationToken,
     ) -> Result<RunOutcome> {
@@ -1396,6 +1443,14 @@ impl AgentLoop {
 
             self.record_usage(segment, turn, &response, &sink, budget)
                 .await;
+            if let Some(cap) = token_cap {
+                let used = self.usage.lock().await.snapshot().total_tokens;
+                if used >= cap {
+                    anyhow::bail!(
+                        "token cap reached for subagent ({used}/{cap} tokens); stopping"
+                    );
+                }
+            }
             if self.spend_capped(budget).await {
                 // Backstop: mid-segment trips still bail (the segment-boundary
                 // check in `send_user_message_auto` stops gracefully instead).
@@ -1832,7 +1887,8 @@ impl AgentLoop {
     /// Run a dynamic parallel fan-out batch (`subagents` tool).
     ///
     /// Scheduling rules:
-    /// - Total concurrent children capped at [`MAX_CONCURRENT_SUBAGENTS`].
+    /// - Total concurrent children capped by the live orchestration config
+    ///   (default [`crate::subagents::MAX_CONCURRENT_SUBAGENTS`], max 8).
     /// - `read_only` tasks run in parallel immediately.
     /// - `edit` tasks with non-overlapping `scope_paths` run in parallel.
     /// - Overlapping or unscoped `edit` tasks wait until conflicting edits
@@ -1889,7 +1945,26 @@ impl AgentLoop {
             })
             .collect();
 
-        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBAGENTS));
+        // Global concurrency comes from the live orchestration config (clamped
+        // 1..=8); each profile may further cap its own in-flight runs.
+        let orchestration = self.orchestration_config().await;
+        let global_limit = orchestration
+            .max_concurrent_subagents
+            .clamp(1, crate::config::MAX_ORCHESTRATION_CONCURRENCY);
+        let sem = Arc::new(tokio::sync::Semaphore::new(global_limit));
+        let mut profile_sems: HashMap<String, Arc<tokio::sync::Semaphore>> = HashMap::new();
+        for (_, prof_res) in &resolved {
+            if let Ok(profile) = prof_res {
+                if let Some(limit) = profile.max_concurrent {
+                    let key = profile.name.to_ascii_lowercase();
+                    profile_sems.entry(key).or_insert_with(|| {
+                        Arc::new(tokio::sync::Semaphore::new(
+                            limit.clamp(1, crate::config::MAX_ORCHESTRATION_CONCURRENCY),
+                        ))
+                    });
+                }
+            }
+        }
         let active_scopes: ActiveEditScopes = Arc::new(Mutex::new(Vec::new()));
         let scope_notify = Arc::new(tokio::sync::Notify::new());
         let mut slot_seq: u64 = 0;
@@ -1899,6 +1974,10 @@ impl AgentLoop {
             let active_scopes = Arc::clone(&active_scopes);
             let scope_notify = Arc::clone(&scope_notify);
             let budget = budget.clone();
+            let profile_sem = prof_res
+                .as_ref()
+                .ok()
+                .and_then(|p| profile_sems.get(&p.name.to_ascii_lowercase()).cloned());
             slot_seq += 1;
             let slot_id = slot_seq;
             async move {
@@ -1976,6 +2055,24 @@ impl AgentLoop {
                     }
                 }
 
+                // Per-profile cap first, then the shared global cap, so a
+                // busy profile never holds a global slot while queued behind
+                // its own limit.
+                let _profile_permit = match profile_sem {
+                    Some(psem) => {
+                        let p = tokio::select! {
+                            p = psem.acquire_owned() => match p {
+                                Ok(p) => p,
+                                Err(_) => return (label, Err("profile scheduler closed".to_string())),
+                            },
+                            () = token.cancelled() => {
+                                return (label, Err("cancelled by user while queued".to_string()));
+                            }
+                        };
+                        Some(p)
+                    }
+                    None => None,
+                };
                 let permit = tokio::select! {
                     p = sem.acquire_owned() => match p {
                         Ok(p) => p,
@@ -2109,6 +2206,16 @@ impl AgentLoop {
             workspace_write_lock: Arc::clone(&self.workspace_write_lock),
             run_lock: tokio::sync::Mutex::new(()),
         };
+        if let Some(effort) = profile.reasoning_effort.as_deref() {
+            if let Err(err) = child.set_reasoning_effort(Some(effort)).await {
+                tracing::warn!(
+                    agent = %profile.name,
+                    effort,
+                    error = %err,
+                    "ignoring invalid reasoning_effort override for subagent"
+                );
+            }
+        }
 
         let collecting = Arc::new(SummarySink::default());
         let tagged = Arc::new(SubagentEventSink::new(
@@ -2126,6 +2233,7 @@ impl AgentLoop {
                 tagged_dyn,
                 1,
                 Some(task.budget_turns),
+                profile.max_tokens,
                 &child_budget,
                 token,
             )),
@@ -2170,6 +2278,7 @@ impl AgentLoop {
                     error: msg.clone(),
                     turns_used,
                     cost_usd: child_cost,
+                    total_tokens: child_tokens,
                     duration_ms,
                 })
                 .await;
@@ -2183,6 +2292,7 @@ impl AgentLoop {
                     error: msg.clone(),
                     turns_used,
                     cost_usd: child_cost,
+                    total_tokens: child_tokens,
                     duration_ms,
                 })
                 .await;
@@ -2417,7 +2527,11 @@ impl AgentLoop {
             .join("\n");
 
         let profiles = self.available_profiles().await;
-        let plan_spec = plan_tasks_tool_spec_with_profiles(&profiles);
+        let max_concurrent = self
+            .orchestration_config()
+            .await
+            .max_concurrent_subagents;
+        let plan_spec = plan_tasks_tool_spec_with_profiles_and_limit(&profiles, max_concurrent);
 
         // Step 1: Plan (fresh chat, ONLY `plan_tasks` tool offered).
         sink.on_event(AgentEvent::TurnStarted { turn: 1 }).await;
@@ -2546,6 +2660,7 @@ impl AgentLoop {
                     sink,
                     1,
                     None,
+                    None,
                     &budget,
                     &token,
                 )
@@ -2571,6 +2686,7 @@ impl AgentLoop {
                 ConversationItem::user(synth_prompt),
                 sink,
                 1,
+                None,
                 None,
                 &budget,
                 &token,
@@ -2681,7 +2797,7 @@ impl AgentLoop {
                 ConversationItem::user(CONTINUE_PROMPT)
             };
             let outcome = self
-                .run_segment(prompt, sink.clone(), segment, None, &budget, &token)
+                .run_segment(prompt, sink.clone(), segment, None, None, &budget, &token)
                 .await?;
 
             // Natural completion: nothing to continue.

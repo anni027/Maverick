@@ -172,6 +172,12 @@ pub struct AgentProfile {
     pub reasoning_effort: Option<String>,
     /// Default turn cap for this profile (clamped to `1..=SUBAGENT_BUDGET_TURNS`).
     pub max_turns: u32,
+    /// Optional cumulative token cap for one child run (`None` = uncapped).
+    pub max_tokens: Option<u64>,
+    /// Optional per-profile concurrent-run cap (`None` = only the global cap).
+    pub max_concurrent: Option<usize>,
+    /// Whether the orchestrator may delegate to this profile.
+    pub enabled: bool,
     /// System prompt body for the child agent.
     pub system_prompt: String,
     /// Source scope label: `"local"` | `"repo"` | `"user"` | `"builtin"`.
@@ -191,6 +197,12 @@ pub struct AgentProfileDto {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub max_turns: u32,
+    /// Effective cumulative token cap for one child run (`None` = uncapped).
+    pub max_tokens: Option<u64>,
+    /// Effective per-profile concurrency cap (`None` = only the global cap).
+    pub max_concurrent: Option<usize>,
+    /// Whether the orchestrator may delegate to this profile.
+    pub enabled: bool,
     pub scope: String,
     pub path: Option<String>,
 }
@@ -206,6 +218,9 @@ impl From<&AgentProfile> for AgentProfileDto {
             model: p.model.clone(),
             reasoning_effort: p.reasoning_effort.clone(),
             max_turns: p.max_turns,
+            max_tokens: p.max_tokens,
+            max_concurrent: p.max_concurrent,
+            enabled: p.enabled,
             scope: p.scope.clone(),
             path: p.path.clone(),
         }
@@ -234,6 +249,9 @@ pub fn builtin_profiles() -> Vec<AgentProfile> {
             model: None,
             reasoning_effort: None,
             max_turns: 8,
+            max_tokens: None,
+            max_concurrent: None,
+            enabled: true,
             system_prompt: "You are a focused read-only research subagent. Gather accurate facts with \
                             exact file paths, line numbers, or URLs. Never attempt to modify files or \
                             run shell commands. Return a concise, structured summary of your findings \
@@ -254,6 +272,9 @@ pub fn builtin_profiles() -> Vec<AgentProfile> {
             model: None,
             reasoning_effort: None,
             max_turns: 8,
+            max_tokens: None,
+            max_concurrent: None,
+            enabled: true,
             system_prompt: "You are a focused read-only code review subagent. Inspect the requested code \
                             for correctness bugs, missing edge cases, error-handling gaps, security issues, \
                             and regressions. Cite exact file paths and line numbers. Never attempt to edit \
@@ -271,6 +292,9 @@ pub fn builtin_profiles() -> Vec<AgentProfile> {
             model: None,
             reasoning_effort: None,
             max_turns: SUBAGENT_BUDGET_TURNS,
+            max_tokens: None,
+            max_concurrent: None,
+            enabled: true,
             system_prompt: "You are a focused implementation subagent. Complete the assigned goal cleanly \
                             using minimal, idiomatic edits that match existing codebase conventions. Stay \
                             strictly inside your assigned scope paths when provided. Verify your changes \
@@ -288,6 +312,9 @@ pub fn builtin_profiles() -> Vec<AgentProfile> {
             model: None,
             reasoning_effort: None,
             max_turns: SUBAGENT_BUDGET_TURNS,
+            max_tokens: None,
+            max_concurrent: None,
+            enabled: true,
             system_prompt: "You are a focused subagent delegated a self-contained subtask. Work efficiently \
                             within your turn budget and return a concise summary of what you found or did."
                 .to_string(),
@@ -354,9 +381,58 @@ pub fn load_agent_profiles(app_data_dir: Option<&Path>, ws_dir: Option<&Path>) -
     map.into_values().collect()
 }
 
+/// Apply persisted orchestration overrides on top of loaded profiles.
+///
+/// Overrides win over profile frontmatter/built-ins. `enabled: false` keeps the
+/// profile visible in settings but makes [`resolve_profile`] refuse it. Keys
+/// match case-insensitively so `Researcher` in config also hits `researcher`.
+pub fn apply_orchestration(
+    profiles: &mut [AgentProfile],
+    orchestration: &crate::config::OrchestrationConfig,
+) {
+    for p in profiles.iter_mut() {
+        let ov = orchestration
+            .agents
+            .get(&p.name)
+            .or_else(|| {
+                orchestration
+                    .agents
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&p.name))
+                    .map(|(_, v)| v)
+            });
+        let Some(ov) = ov else { continue };
+        if let Some(model) = ov.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            p.model = Some(model.to_string());
+        }
+        if let Some(effort) = ov
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            p.reasoning_effort = Some(effort.to_ascii_lowercase());
+        }
+        if let Some(turns) = ov.max_turns {
+            p.max_turns = turns.clamp(1, SUBAGENT_BUDGET_TURNS);
+        }
+        if let Some(tokens) = ov.max_tokens {
+            p.max_tokens = Some(tokens.max(1));
+        }
+        if let Some(concurrent) = ov.max_concurrent {
+            p.max_concurrent = Some(
+                concurrent.clamp(1, crate::config::MAX_ORCHESTRATION_CONCURRENCY),
+            );
+        }
+        if let Some(enabled) = ov.enabled {
+            p.enabled = enabled;
+        }
+    }
+}
+
 /// Resolve a profile name (case-insensitive) from `profiles`, falling back to
 /// `"general"` when `requested` is omitted. Returns an error if an explicit
-/// name is unknown.
+/// name is unknown or the profile is disabled in orchestration settings.
 pub fn resolve_profile<'a>(
     profiles: &'a [AgentProfile],
     requested: Option<&str>,
@@ -365,16 +441,27 @@ pub fn resolve_profile<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("general");
-    profiles
+    let profile = profiles
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(wanted))
         .ok_or_else(|| {
-            let available: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+            let available: Vec<&str> = profiles
+                .iter()
+                .filter(|p| p.enabled)
+                .map(|p| p.name.as_str())
+                .collect();
             format!(
                 "Unknown agent profile `{wanted}`. Available profiles: {}",
                 available.join(", ")
             )
-        })
+        })?;
+    if !profile.enabled {
+        return Err(format!(
+            "Agent profile `{}` is disabled in orchestration settings.",
+            profile.name
+        ));
+    }
+    Ok(profile)
 }
 
 /// Parse a markdown agent profile with optional `---` YAML frontmatter.
@@ -502,6 +589,9 @@ pub fn parse_agent_profile_md(
         model,
         reasoning_effort,
         max_turns: max_turns.clamp(1, SUBAGENT_BUDGET_TURNS),
+        max_tokens: None,
+        max_concurrent: None,
+        enabled: true,
         system_prompt,
         scope: scope.to_string(),
         path: path.map(|p| p.to_string_lossy().to_string()),
@@ -791,10 +881,11 @@ pub fn parse_subagent_batch_args(args: &serde_json::Value) -> Result<Vec<Subagen
 }
 
 fn format_profiles_for_description(profiles: &[AgentProfile]) -> String {
-    if profiles.is_empty() {
+    let enabled: Vec<&AgentProfile> = profiles.iter().filter(|p| p.enabled).collect();
+    if enabled.is_empty() {
         return "general (edit)".to_string();
     }
-    profiles
+    enabled
         .iter()
         .map(|p| {
             let desc = if p.description.is_empty() {
@@ -815,13 +906,27 @@ pub fn subagent_tool_spec() -> ToolSpec {
 
 /// Profile-aware [`ToolSpec`] for single delegation (deterministically ordered).
 pub fn subagent_tool_spec_with_profiles(profiles: &[AgentProfile]) -> ToolSpec {
+    subagent_tool_spec_with_profiles_and_limit(profiles, MAX_CONCURRENT_SUBAGENTS)
+}
+
+/// Single-delegation spec advertising the configured global concurrency cap.
+pub fn subagent_tool_spec_with_profiles_and_limit(
+    profiles: &[AgentProfile],
+    max_concurrent: usize,
+) -> ToolSpec {
     let list = format_profiles_for_description(profiles);
-    let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+    let names: Vec<&str> = profiles
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.name.as_str())
+        .collect();
+    let max_concurrent = max_concurrent.clamp(1, crate::config::MAX_ORCHESTRATION_CONCURRENCY);
     ToolSpec {
         name: SUBAGENT_TOOL_NAME.to_string(),
         description: Some(format!(
             "Delegate a self-contained subtask to a named child agent with a fresh context. \
-             The child returns a compact summary only; nested delegation is disabled.\n\
+             The child returns a compact summary only; nested delegation is disabled; up to \
+             {max_concurrent} child agents may run concurrently.\n\
              Available profiles:\n{list}"
         )),
         parameters: serde_json::json!({
@@ -854,13 +959,26 @@ pub fn subagent_tool_spec_with_profiles(profiles: &[AgentProfile]) -> ToolSpec {
 
 /// Profile-aware [`ToolSpec`] for dynamic parallel fan-out delegation.
 pub fn subagents_batch_tool_spec_with_profiles(profiles: &[AgentProfile]) -> ToolSpec {
+    subagents_batch_tool_spec_with_profiles_and_limit(profiles, MAX_CONCURRENT_SUBAGENTS)
+}
+
+/// Batch-delegation spec advertising the configured global concurrency cap.
+pub fn subagents_batch_tool_spec_with_profiles_and_limit(
+    profiles: &[AgentProfile],
+    max_concurrent: usize,
+) -> ToolSpec {
     let list = format_profiles_for_description(profiles);
-    let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+    let names: Vec<&str> = profiles
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.name.as_str())
+        .collect();
+    let max_concurrent = max_concurrent.clamp(1, crate::config::MAX_ORCHESTRATION_CONCURRENCY);
     ToolSpec {
         name: SUBAGENTS_BATCH_TOOL_NAME.to_string(),
         description: Some(format!(
             "Delegate multiple independent subtasks in one batch. Read-only agents and edit agents \
-             with non-overlapping `scope_paths` run concurrently (up to {MAX_CONCURRENT_SUBAGENTS} \
+             with non-overlapping `scope_paths` run concurrently (up to {max_concurrent} \
              at a time); overlapping or unscoped edit tasks serialize safely. Returns one compact \
              summary per task in input order.\n\
              Available profiles:\n{list}"
@@ -1063,7 +1181,16 @@ pub fn parse_plan_tasks_args(
 /// Offered as the *only* tool during planning so even smaller/free models
 /// reliably decompose a request into parallel subtasks before execution.
 pub fn plan_tasks_tool_spec_with_profiles(profiles: &[AgentProfile]) -> ToolSpec {
-    let base = subagents_batch_tool_spec_with_profiles(profiles);
+    plan_tasks_tool_spec_with_profiles_and_limit(profiles, MAX_CONCURRENT_SUBAGENTS)
+}
+
+/// Swarm planner spec advertising the configured global concurrency cap.
+pub fn plan_tasks_tool_spec_with_profiles_and_limit(
+    profiles: &[AgentProfile],
+    max_concurrent: usize,
+) -> ToolSpec {
+    let max_concurrent = max_concurrent.clamp(1, crate::config::MAX_ORCHESTRATION_CONCURRENCY);
+    let base = subagents_batch_tool_spec_with_profiles_and_limit(profiles, max_concurrent);
     let list = format_profiles_for_description(profiles);
     let mut params = base.parameters;
     if let Some(props) = params.get_mut("properties").and_then(|p| p.as_object_mut()) {
@@ -1306,6 +1433,51 @@ Inspect code for vulnerabilities.
             "Do these:\n1. Research Blood lang\n2. Build index.html racing game"
         ));
         assert!(should_auto_swarm("use subagents to check this"));
+    }
+
+    #[test]
+    fn orchestration_overrides_apply_and_disable_profiles() {
+        use crate::config::{AgentOverride, OrchestrationConfig};
+        use std::collections::HashMap;
+
+        let mut agents = HashMap::new();
+        agents.insert(
+            "Researcher".to_string(),
+            AgentOverride {
+                model: Some("claude-haiku".into()),
+                reasoning_effort: Some("HIGH".into()),
+                max_turns: Some(3),
+                max_tokens: Some(1500),
+                max_concurrent: Some(2),
+                enabled: Some(false),
+            },
+        );
+        let mut profiles = builtin_profiles();
+        apply_orchestration(
+            &mut profiles,
+            &OrchestrationConfig {
+                max_concurrent_subagents: 2,
+                agents,
+            },
+        );
+        let r = profiles.iter().find(|p| p.name == "researcher").unwrap();
+        assert_eq!(r.model.as_deref(), Some("claude-haiku"));
+        assert_eq!(r.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(r.max_turns, 3);
+        assert_eq!(r.max_tokens, Some(1500));
+        assert_eq!(r.max_concurrent, Some(2));
+        assert!(!r.enabled);
+        assert!(resolve_profile(&profiles, Some("researcher")).is_err());
+
+        let spec = subagent_tool_spec_with_profiles_and_limit(&profiles, 2);
+        let desc = spec.description.unwrap_or_default();
+        assert!(!desc.contains("- researcher"));
+        assert!(desc.contains("up to 2 child agents"));
+
+        let dto = AgentProfileDto::from(r);
+        assert_eq!(dto.max_tokens, Some(1500));
+        assert_eq!(dto.max_concurrent, Some(2));
+        assert!(!dto.enabled);
     }
 
     #[test]

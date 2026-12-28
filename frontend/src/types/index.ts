@@ -64,10 +64,11 @@ export type AgentEventType =
   | { type: 'QuestionAsked'; id: string; questions: PendingQuestion[] }
   | { type: 'SubagentStarted'; id: string; agent: string; mode: 'read_only' | 'edit' | string; goal: string; budget_turns: number }
   | { type: 'SubagentProgress'; id: string; turn: number; kind: 'thinking' | 'tool_start' | 'tool_done' | string; label: string; detail: string }
+  | { type: 'SubagentUsage'; id: string; turn: number; prompt_tokens: number; completion_tokens: number; total_tokens: number; cost_usd: number }
   | { type: 'SubagentCompleted'; id: string; agent: string; summary: string; turns_used: number; cost_usd: number; total_tokens: number; duration_ms: number }
-  | { type: 'SubagentFailed'; id: string; agent: string; error: string; turns_used: number; cost_usd: number; duration_ms: number };
+  | { type: 'SubagentFailed'; id: string; agent: string; error: string; turns_used: number; cost_usd: number; total_tokens?: number; duration_ms: number };
 
-/** Read-only DTO returned by `list_agent_profiles` (Settings → Agents). */
+/** Effective agent profile returned by `list_agent_profiles` (overrides applied). */
 export interface AgentProfileDto {
   name: string;
   description: string;
@@ -77,8 +78,35 @@ export interface AgentProfileDto {
   model?: string | null;
   reasoning_effort?: string | null;
   max_turns: number;
+  max_tokens?: number | null;
+  max_concurrent?: number | null;
+  enabled?: boolean;
   scope: 'local' | 'repo' | 'user' | 'builtin' | string;
   path?: string | null;
+}
+
+/** Per-agent override persisted in `config.toml` under `[orchestration]`. */
+export interface AgentOverride {
+  model?: string | null;
+  reasoning_effort?: string | null;
+  max_turns?: number | null;
+  max_tokens?: number | null;
+  max_concurrent?: number | null;
+  enabled?: boolean | null;
+}
+
+/** Subagent orchestration policy (`get_orchestration_config`). */
+export interface OrchestrationConfig {
+  max_concurrent_subagents: number;
+  agents: Record<string, AgentOverride>;
+}
+
+/** A file written by the main agent or a subagent (right-dock Created by agents). */
+export interface AgentFileEvent {
+  path: string;
+  agent: string;
+  sessionId?: string;
+  at: number;
 }
 
 /** One line of progress emitted by a running child subagent. */

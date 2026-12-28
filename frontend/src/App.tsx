@@ -9,7 +9,7 @@ import Settings from './components/Settings';
 import ApertureLogo from './components/ApertureLogo';
 import { PanelIcon, SettingsIcon, PlusIcon } from './components/icons';
 import { type RunStatusData } from './components/RunStatusBar';
-import { Artifact, ProviderInfo, UiConfig, DEFAULT_UI_CONFIG, ModelPreset } from './types';
+import { Artifact, ProviderInfo, SubagentRunState, UiConfig, DEFAULT_UI_CONFIG, ModelPreset } from './types';
 import { useTheme, type ThemeMode } from './hooks/useTheme';
 import { generateGenUiPrompt } from './openui/library';
 
@@ -30,6 +30,9 @@ export default function App() {
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
   const [artifactOpen, setArtifactOpen] = useState(false);
+  // Live subagent runs mirrored from Chat so the right dock's orchestration
+  // panel shows the same session's active/completed runs.
+  const [subagentRuns, setSubagentRuns] = useState<SubagentRunState[]>([]);
   // Automatically reveal the right dock whenever a file/app/game preview opens.
   useEffect(() => {
     if (artifactOpen) setShowWorkspace(true);
@@ -541,6 +544,7 @@ export default function App() {
               setActiveArtifactId={setActiveArtifactId}
               artifactOpen={artifactOpen}
               setArtifactOpen={setArtifactOpen}
+              onSubagentRunsChange={setSubagentRuns}
             />
           </div>
           {showWorkspace && (
@@ -549,6 +553,8 @@ export default function App() {
               artifacts={artifacts}
               activeArtifactId={activeArtifactId}
               artifactOpen={artifactOpen}
+              subagentRuns={subagentRuns}
+              providers={visibleProviders.length ? visibleProviders : providers}
               onSelectArtifact={setActiveArtifactId}
               onCloseTab={id => {
                 setArtifacts(prev => {

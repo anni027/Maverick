@@ -941,7 +941,7 @@ export default function Settings({ isOpen, onClose, sessionId, providers, curren
                     <span className="mono" style={{fontSize:'11px', color:'var(--muted)', border:'1px solid var(--line)', padding:'4px 8px', borderRadius:999}}>{agentProfiles.length} profiles</span>
                   </div>
                   <div className="mono" style={{fontSize:'11px', color:'var(--muted)', lineHeight:1.5}}>
-                    Read-only view. Add or override profiles by placing markdown files with YAML frontmatter in <span style={{color:'var(--text)'}}>.maverick/agents/*.md</span> (workspace, repo parent, or <span style={{color:'var(--text)'}}>~/.maverick/agents/</span>).
+                    Read-only view of effective limits. Edit concurrency, model, reasoning effort, max turns/tokens and enablement in the right dock → <span style={{color:'var(--text)'}}>Agents</span>. Add or override profiles with markdown + YAML frontmatter in <span style={{color:'var(--text)'}}>.maverick/agents/*.md</span> (workspace, repo parent, or <span style={{color:'var(--text)'}}>~/.maverick/agents/</span>).
                   </div>
                   {agentProfiles.length===0 ? (
                     <div className="mono" style={{textAlign:'center', padding:'20px', color:'var(--muted)', fontSize:'12px'}}>No agent profiles found</div>
@@ -953,7 +953,12 @@ export default function Settings({ isOpen, onClose, sessionId, providers, curren
                             <span style={{fontWeight:600, fontSize:'13px'}}>{a.name}</span>
                             <span className="badge mono">{a.scope}</span>
                             <span className="mono" style={{fontSize:'10px', color:'var(--muted)', border:'1px solid var(--line)', padding:'1px 6px', borderRadius:999}}>{a.mode === 'read_only' ? 'read-only' : 'edit'}</span>
-                            <span className="mono" style={{fontSize:'10px', color:'var(--faint)', marginLeft:'auto'}}>max {a.max_turns} turns</span>
+                            <span className="mono" style={{fontSize:'10px', color:'var(--faint)', marginLeft:'auto'}}>
+                              max {a.max_turns} turns
+                              {a.max_tokens ? ` · ${a.max_tokens} tok` : ''}
+                              {a.max_concurrent ? ` · ${a.max_concurrent} conc` : ''}
+                              {a.enabled === false ? ' · disabled' : ''}
+                            </span>
                           </div>
                           <div className="mono" style={{fontSize:'11px', color:'var(--muted)', lineHeight:1.5}}>{a.description || 'No description'}</div>
                           <div className="mono" style={{fontSize:'10.5px', color:'var(--faint)', lineHeight:1.4}}>

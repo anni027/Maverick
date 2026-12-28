@@ -1634,7 +1634,15 @@ pub async fn set_session_workspace(
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
     let store = crate::workspaces::WorkspaceStore::new(&state.app_data_dir);
-    let canon = store.set_session_workspace(&session_id, path.as_deref())?;
+    // Accept local paths, `file://` URLs, `~/…`, and remote git URLs (cloned
+    // into app data on first use and reused afterwards).
+    let resolved = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(raw) => Some(
+            crate::workspaces::resolve_workspace_input(&state.app_data_dir, raw).await?,
+        ),
+        None => None,
+    };
+    let canon = store.set_session_workspace(&session_id, resolved.as_deref())?;
     if let Some(agent) = state.agent_loops.read().await.get(&session_id) {
         agent
             .set_session_workspace(canon.clone().map(std::path::PathBuf::from))
@@ -1657,8 +1665,14 @@ pub async fn set_default_workspace(
     path: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
+    let resolved = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(raw) => Some(
+            crate::workspaces::resolve_workspace_input(&state.app_data_dir, raw).await?,
+        ),
+        None => None,
+    };
     crate::workspaces::WorkspaceStore::new(&state.app_data_dir)
-        .set_default_workspace(path.as_deref())
+        .set_default_workspace(resolved.as_deref())
 }
 
 /// Recent workspaces (folders that still exist, most-recent first).
@@ -2200,11 +2214,38 @@ pub async fn list_agent_profiles(
         Some(sid) => ws_store.effective_session_dir(sid),
         None => Some(global_workspace_dir(&state)),
     };
-    let profiles = crate::subagents::load_agent_profiles(Some(&state.app_data_dir), ws.as_deref());
+    let mut profiles =
+        crate::subagents::load_agent_profiles(Some(&state.app_data_dir), ws.as_deref());
+    let orchestration = state.config_manager.orchestration_config().await;
+    crate::subagents::apply_orchestration(&mut profiles, &orchestration);
     Ok(profiles
         .iter()
         .map(crate::subagents::AgentProfileDto::from)
         .collect())
+}
+
+/// Current subagent orchestration policy (global concurrency cap + per-agent
+/// overrides: model, reasoning effort, max turns, max tokens, concurrency,
+/// enabled).
+#[command(rename_all = "snake_case")]
+pub async fn get_orchestration_config(
+    state: State<'_, AppState>,
+) -> Result<crate::config::OrchestrationConfig, String> {
+    Ok(state.config_manager.orchestration_config().await)
+}
+
+/// Persist subagent orchestration policy. Returns the sanitized config
+/// (clamped concurrency/turns/tokens, trimmed strings, empty overrides removed).
+#[command(rename_all = "snake_case")]
+pub async fn set_orchestration_config(
+    orchestration: crate::config::OrchestrationConfig,
+    state: State<'_, AppState>,
+) -> Result<crate::config::OrchestrationConfig, String> {
+    state
+        .config_manager
+        .set_orchestration_config(orchestration)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Install a skill from raw SKILL.md content
