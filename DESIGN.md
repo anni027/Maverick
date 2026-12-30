@@ -44,7 +44,7 @@ Status colors are desaturated (muted red/green) for legibility only.
 ## Elements & Interaction
 
 1. **Shell**: `.mv-shell` flex row with 14px gutters. Sidebar card, 56px frosted header, chat card, optional 300px right dock (collapsed preview card + segmented Workspace / Agents tabs).
-2. **Sidebar**: brand lockup, black "New chat" pill, quick nav (Workspace toggle, Settings), grouped history, footer identity card.
+2. **Sidebar**: brand lockup (standalone aperture mark + wordmark, no tile behind the logo), black "New chat" pill, quick nav (Workspace toggle, Settings), grouped history, footer identity card.
 3. **Header**: model/preset badge left, centered session title, workspace toggle + new chat + settings right.
 4. **Messages**: user bubble right with black avatar; assistant left with logo avatar and inverted black bubble.
 5. **Workspace tab**: editable workspace path/git URL field (local paths, `file://`, `~/…`, or shallow-cloned git URLs), recent workspaces, breadcrumb navigation, folders-first file list with sizes, and a "Created by agents" list fed by main/subagent writes (click a previewable file to open it).

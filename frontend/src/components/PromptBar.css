@@ -40,6 +40,21 @@
   transform-origin: bottom left;
 }
 
+/* Below-the-button drops (model + thinking level): the model picker sits
+   right of the composer input, so a top-anchored menu spans the whole pill
+   and hangs toward the left. Anchor these menus below their trigger instead. */
+.prompt-bar__menu[data-kind='model'],
+.prompt-bar__menu[data-kind='effort'] {
+  top: calc(100% + 10px);
+  bottom: auto;
+  transform-origin: top left;
+}
+.prompt-bar__menu[data-kind='effort'] {
+  right: 0;
+  left: auto;
+  transform-origin: top right;
+}
+
 .prompt-bar__menu-footer {
   margin-top: 4px;
   padding-top: 4px;
@@ -169,6 +184,7 @@
   border-radius: var(--pb-radius);
   background: var(--pb-bg);
   cursor: text;
+  transition: border-radius 180ms var(--pb-ease-out), padding 180ms var(--pb-ease-out);
 }
 
 .prompt-bar__field::before {
@@ -269,6 +285,7 @@
   resize: none;
   outline: none;
   overflow-wrap: anywhere;
+  transition: height 140ms var(--pb-ease-out);
 }
 
 /* Global `input,textarea` (background, radius) and `textarea:focus`

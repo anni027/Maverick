@@ -2752,14 +2752,14 @@ impl AgentLoop {
         if let Ok(mut acted) = self.acted.lock() {
             *acted = false;
         }
-        // Unbounded running is an explicit `spend_cap_usd` opt-in *and* an
-        // explicit auto-continue opt-in: a configured `auto_continue: false`
-        // means one segment even when a cap is set. A negative cap is invalid
-        // (rejected at set time) and must not enable unbounded running.
-        let capped = matches!(budget.spend_cap_usd, Some(cap) if cap >= 0.0);
-        let unbounded = budget.auto_continue && capped;
+        // Long-running goal mode: when auto-continue is enabled a goal keeps
+        // going through as many budget segments as it needs until the model
+        // reports natural completion (or repeats itself / is cancelled / trips
+        // the spend cap). `max_segments` is advisory metadata for the boundary
+        // event and no longer hard-stops the run. `auto_continue: false` still
+        // forces a single segment.
         let max_segments = if budget.auto_continue {
-            budget.effective_max_segments()
+            budget.effective_max_segments().max(ABSOLUTE_MAX_SEGMENTS)
         } else {
             1
         };
@@ -2800,8 +2800,9 @@ impl AgentLoop {
                 .run_segment(prompt, sink.clone(), segment, None, None, &budget, &token)
                 .await?;
 
-            // Natural completion: nothing to continue.
-            if !outcome.hit_budget {
+            // Natural completion: its the goal finished, so stop. Anything
+            // else (or `auto_continue: false`) ends the run too.
+            if !outcome.hit_budget || !budget.auto_continue {
                 break;
             }
             // Broken-loop guard: two identical wrap-up outcomes in a row
@@ -2816,11 +2817,14 @@ impl AgentLoop {
             }
             prev_wrap_up = Some(current_wrap_up);
             last_wrap_up = outcome.wrap_up_text;
-            // Segment cap applies only in the unbounded case above (auto-continue
-            // with a spend cap is the explicit opt-in). Without a cost signal the
-            // cap can never trip, so also stop at an absolute backstop to avoid
-            // looping forever on providers that report no cost.
-            if segment >= max_segments && (!unbounded || segment >= ABSOLUTE_MAX_SEGMENTS) {
+            // Long-running goal mode: a run only ends when the model finishes
+            // naturally (no wrap-up hit), repeats the same wrap-up (spin guard),
+            // is cancelled, or trips the spend cap. `max_segments` is now a
+            // soft reporting value, not a hard stop — a goal that needs 12
+            // segments keeps going instead of cutting off after 3. The absolute
+            // backstop still prevents an infinite loop if a provider never
+            // reports cost and keeps hitting the budget.
+            if segment >= ABSOLUTE_MAX_SEGMENTS {
                 break;
             }
             segment = segment.saturating_add(1);
@@ -3459,46 +3463,61 @@ mod tests {
         assert!(agent.open_todo_labels().await.is_empty());
     }
 
-    /// Provider always tool-calls, todos stay open: the runner must cross two
-    /// segment boundaries, hit `MAX_SEGMENTS`, and end gracefully — no bail.
+    /// Provider always tool-calls, todos stay open: a long-running goal keeps
+    /// going past the old 3-segment cap until the absolute backstop, ending
+    /// gracefully with no hard-ceiling bail.
+    /// Long-running goal mode: an always-tool-calling task must cross the old
+    /// `MAX_SEGMENTS` (3) cap instead of stopping there. The watcher cancels
+    /// once a segment past the old cap starts, keeping the test fast.
     #[tokio::test]
-    async fn always_tool_calling_provider_runs_max_segments() {
+    async fn always_tool_calling_provider_keeps_going_past_old_cap() {
         let script = vec![ScriptedTurn {
             text: "still working",
             tool_calls: vec![(UNKNOWN_TOOL, "{}")],
         }];
         let (agent, sink) = build_agent(script, true).await;
         seed_todos(&agent, vec![("work", TodoStatus::InProgress)]).await;
+        let watcher_agent = agent.clone();
+        let watcher_sink = sink.clone();
+        let watcher = tokio::spawn(async move {
+            loop {
+                let seen = watcher_sink
+                    .events()
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::SegmentBoundary { segment, .. } if *segment > MAX_SEGMENTS));
+                if seen {
+                    watcher_agent.cancel_current_run();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
         let result = agent
             .send_user_message_auto("run the scripted scenario", sink.clone())
             .await;
-        result.expect("segmented run must end gracefully");
+        watcher.abort();
+        // The watcher cancels once a segment past the old cap is reached; the
+        // run surfaces that as a graceful cancellation error.
+        assert!(
+            result.is_err() && result.unwrap_err().to_string().contains("cancelled"),
+            "run ends via cancel after passing the old cap"
+        );
 
         let events = sink.events();
         let boundaries = events
             .iter()
             .filter(|e| matches!(e, AgentEvent::SegmentBoundary { .. }))
             .count();
-        assert_eq!(
-            boundaries,
-            (MAX_SEGMENTS - 1) as usize,
-            "one boundary event per auto-continued segment"
+        assert!(
+            boundaries >= MAX_SEGMENTS as usize,
+            "goal mode continues past the old max_segments cap (got {boundaries})"
         );
         assert!(
             events.iter().any(
-                |e| matches!(e, AgentEvent::SegmentBoundary { segment, max_segments }
-                    if *segment == MAX_SEGMENTS && *max_segments == MAX_SEGMENTS)
+                |e| matches!(e, AgentEvent::SegmentBoundary { segment, .. }
+                    if *segment > MAX_SEGMENTS)
             ),
-            "final segment boundary carries the cap"
-        );
-        // Three independent budgets were consumed.
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e, AgentEvent::BudgetWarning { .. }))
-                .count(),
-            MAX_SEGMENTS as usize,
-            "one budget warning per segment"
+            "boundaries run past the old cap"
         );
         // No hard-ceiling bail anywhere in the event stream.
         assert!(
@@ -3775,14 +3794,33 @@ mod tests {
         )
         .await;
         seed_todos(&agent, vec![("work", TodoStatus::InProgress)]).await;
-        agent
+        let watcher_agent = agent.clone();
+        let watcher_sink = sink.clone();
+        let watcher = tokio::spawn(async move {
+            loop {
+                let seen = watcher_sink
+                    .events()
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::SegmentBoundary { segment, .. } if *segment >= 3));
+                if seen {
+                    watcher_agent.cancel_current_run();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let result = agent
             .send_user_message_auto("run the scripted scenario", sink.clone())
-            .await
-            .expect("segmented run must end gracefully");
+            .await;
+        watcher.abort();
+        assert!(
+            result.is_err() && result.unwrap_err().to_string().contains("cancelled"),
+            "run ends via cancel after passing the old cap"
+        );
 
         let events = sink.events();
         let turns = turns_of(&events);
-        assert_eq!(turns.last(), Some(&6), "wrap-up fires at max_turns+1 = 6");
+        assert_eq!(turns.iter().max(), Some(&6), "wrap-up fires at max_turns+1 = 6");
         assert!(
             turns.iter().all(|t| *t <= 6),
             "no turns beyond the custom wrap-up"
@@ -3791,13 +3829,9 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, AgentEvent::SegmentBoundary { .. }))
             .count();
-        assert_eq!(boundaries, 1, "custom max_segments = 2 → one boundary");
         assert!(
-            events.iter().any(
-                |e| matches!(e, AgentEvent::SegmentBoundary { segment, max_segments }
-                    if *segment == 2 && *max_segments == 2)
-            ),
-            "boundary carries the custom cap"
+            boundaries >= 2,
+            "goal mode continues past custom max_segments = 2 (got {boundaries})"
         );
     }
 

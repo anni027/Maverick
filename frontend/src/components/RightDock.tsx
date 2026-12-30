@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { Artifact, ProviderInfo, SubagentRunState } from '../types';
-import ArtifactDrawer from './ArtifactDrawer';
-import OrchestrationPanel from './OrchestrationPanel';
 import WorkspacePanel from './WorkspacePanel';
+
+// Both panels render on demand (preview expanded / Agents tab): split them so a
+// chat-only session never downloads the artifact drawer or the orchestration UI.
+const ArtifactDrawer = lazy(() => import('./ArtifactDrawer'));
+const OrchestrationPanel = lazy(() => import('./OrchestrationPanel'));
 
 interface RightDockProps {
   sessionId: string;
@@ -11,6 +14,9 @@ interface RightDockProps {
   artifactOpen: boolean;
   subagentRuns: SubagentRunState[];
   providers: ProviderInfo[];
+  /** Controlled active tab (optional — falls back to local storage). */
+  tab?: DockTab;
+  onTabChange?: (next: DockTab) => void;
   onSelectArtifact: (id: string) => void;
   onCloseTab: (id: string) => void;
   onOpenPreview: () => void;
@@ -20,16 +26,18 @@ interface RightDockProps {
 }
 
 type DockTab = 'workspace' | 'agents';
-const DOCK_DEFAULT_WIDTH = 300;
-const DOCK_EXPANDED_WIDTH_STORAGE = 'maverick.dockExpandedWidth';
+const DOCK_WIDTH_STORAGE = 'maverick.dockWidth';
 const PREVIEW_SPLIT_STORAGE = 'maverick.previewSplitPct';
 const DOCK_TAB_STORAGE = 'maverick.dockTab';
+const DOCK_MIN_W = 300;
+const DOCK_MAX_W = 560;
 
 /**
- * Unified right-hand dock: Preview card stacked above switchable Workspace
- * (files + agent-created files) and Agents (subagent orchestration, limits,
- * usage) sections. Stays compact when idle, and smoothly grows when a file,
- * web app, or game is opened for preview.
+ * Right-hand dock: an in-layout section (like the left rail / ChatGPT sidebar)
+ * sitting beside the chat, not a floating window. Width is resizable by
+ * dragging its left edge and persists. Holds the Preview card above switchable
+ * Workspace (files + agent-created files) and Agents (subagent orchestration,
+ * limits, usage) tabs.
  */
 export default function RightDock({
   sessionId,
@@ -38,6 +46,8 @@ export default function RightDock({
   artifactOpen,
   subagentRuns,
   providers,
+  tab: controlledTab,
+  onTabChange,
   onSelectArtifact,
   onCloseTab,
   onOpenPreview,
@@ -49,15 +59,17 @@ export default function RightDock({
   const isExpanded = artifactOpen && !!active;
   const [maximized, setMaximized] = useState(false);
 
-  const [tab, setTab] = useState<DockTab>(() => {
+  const [localTab, setLocalTab] = useState<DockTab>(() => {
     try {
       return localStorage.getItem(DOCK_TAB_STORAGE) === 'agents' ? 'agents' : 'workspace';
     } catch {
       return 'workspace';
     }
   });
+  const tab = controlledTab ?? localTab;
   const selectTab = (next: DockTab) => {
-    setTab(next);
+    setLocalTab(next);
+    onTabChange?.(next);
     try {
       localStorage.setItem(DOCK_TAB_STORAGE, next);
     } catch { /* private mode */ }
@@ -70,20 +82,41 @@ export default function RightDock({
     if (!isExpanded) setMaximized(false);
   }, [isExpanded]);
 
-  // Expanded dock width (only used while Preview is open; idle collapses to 300px).
-  const [expandedWidth, setExpandedWidth] = useState<number>(() => {
-    const fallback = Math.min(580, Math.max(380, Math.round(window.innerWidth * 0.44)));
+  // Section width: drag the left edge to resize (300–560px), persisted.
+  const [width, setWidth] = useState<number>(() => {
     try {
-      const raw = localStorage.getItem(DOCK_EXPANDED_WIDTH_STORAGE);
+      const raw = localStorage.getItem(DOCK_WIDTH_STORAGE);
       const n = raw ? Number(raw) : NaN;
-      if (Number.isFinite(n) && n >= 340) {
-        return Math.min(n, Math.max(360, Math.round(window.innerWidth * 0.56)));
-      }
+      if (Number.isFinite(n) && n >= DOCK_MIN_W && n <= DOCK_MAX_W) return n;
     } catch { /* private mode */ }
-    return fallback;
+    return 340;
   });
-  const widthRef = useRef(expandedWidth);
-  widthRef.current = expandedWidth;
+  const widthRef = useRef(width);
+  widthRef.current = width;
+
+  const startResizeX = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = widthRef.current;
+    const onMove = (ev: PointerEvent) => {
+      const max = Math.max(DOCK_MIN_W, Math.min(DOCK_MAX_W, Math.round(window.innerWidth * 0.5)));
+      const next = Math.min(max, Math.max(DOCK_MIN_W, Math.round(startW + (startX - ev.clientX))));
+      setWidth(next);
+    };
+    const onUp = () => {
+      document.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerup', onUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      try {
+        localStorage.setItem(DOCK_WIDTH_STORAGE, String(widthRef.current));
+      } catch { /* private mode */ }
+    };
+    document.addEventListener('pointermove', onMove);
+    document.addEventListener('pointerup', onUp);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+  };
 
   // Vertical share given to Preview while expanded (percentage of dock height).
   const [splitPct, setSplitPct] = useState<number>(() => {
@@ -97,38 +130,6 @@ export default function RightDock({
   const splitRef = useRef(splitPct);
   splitRef.current = splitPct;
   const dockRef = useRef<HTMLDivElement>(null);
-
-  // Clamp expanded width on window resize so Chat + composer remain usable.
-  useEffect(() => {
-    const onResize = () => {
-      const maxAllowed = Math.max(340, Math.round(window.innerWidth * 0.58));
-      setExpandedWidth(prev => (prev > maxAllowed ? maxAllowed : prev));
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
-
-  const startResizeX = (e: React.PointerEvent) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startW = widthRef.current;
-    const onMove = (ev: PointerEvent) => {
-      const maxW = Math.max(340, Math.round(window.innerWidth * 0.60));
-      const next = Math.min(maxW, Math.max(320, Math.round(startW + (startX - ev.clientX))));
-      setExpandedWidth(next);
-    };
-    const onUp = () => {
-      document.removeEventListener('pointermove', onMove);
-      document.removeEventListener('pointerup', onUp);
-      document.body.style.cursor = '';
-      try {
-        localStorage.setItem(DOCK_EXPANDED_WIDTH_STORAGE, String(widthRef.current));
-      } catch { /* private mode */ }
-    };
-    document.addEventListener('pointermove', onMove);
-    document.addEventListener('pointerup', onUp);
-    document.body.style.cursor = 'ew-resize';
-  };
 
   const startResizeY = (e: React.PointerEvent) => {
     e.preventDefault();
@@ -151,22 +152,30 @@ export default function RightDock({
     document.body.style.cursor = 'ns-resize';
   };
 
-  const dockWidth = isExpanded ? expandedWidth : DOCK_DEFAULT_WIDTH;
-
   return (
     <div
       ref={dockRef}
       className="mv-right-dock"
-      style={{ width: `${dockWidth}px` }}
+      style={{ width: `${width}px` }}
     >
-      {/* Horizontal width drag handle (visible & active when expanded) */}
-      {isExpanded && (
-        <div
-          className="mv-dock-resize-x"
-          onPointerDown={startResizeX}
-          title="Drag to resize preview & workspace"
-        />
-      )}
+      {/* Left-edge width drag handle (like the sidebar resizer). */}
+      <div
+        className="mv-dock-resize-x"
+        onPointerDown={startResizeX}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize panel"
+        title="Drag to resize panel"
+      />
+
+      {/* Section header: title only — the top-right panel button, the rail
+          icons, and the logo menu all toggle this section, so a close button
+          here would sit under those floating controls. */}
+      <div className="mv-dock-head">
+        <span className="mv-dock-head__title mono">
+          {tab === 'agents' ? 'Agents' : 'Workspace'}
+        </span>
+      </div>
 
       {/* Preview card (always right above the dock tabs) */}
       {isExpanded && active ? (
@@ -174,6 +183,7 @@ export default function RightDock({
           className="mv-preview-card mv-preview-card--expanded"
           style={maximized ? { flex: 1, minHeight: 0 } : { flex: `0 0 ${splitPct}%`, minHeight: '180px' }}
         >
+          <Suspense fallback={null}>
           <ArtifactDrawer
             docked
             artifacts={artifacts}
@@ -185,6 +195,7 @@ export default function RightDock({
             maximized={maximized}
             onToggleMaximize={() => setMaximized(v => !v)}
           />
+          </Suspense>
         </div>
       ) : (
         <button
@@ -304,12 +315,14 @@ export default function RightDock({
       {/* Active panel below Preview */}
       {!maximized && (
         tab === 'agents' ? (
+          <Suspense fallback={null}>
           <OrchestrationPanel
             sessionId={sessionId}
             runs={subagentRuns}
             providers={providers}
             onClose={onCloseDock}
           />
+          </Suspense>
         ) : (
           <WorkspacePanel
             docked

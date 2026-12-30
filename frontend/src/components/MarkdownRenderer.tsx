@@ -1,6 +1,5 @@
 import React, { memo, useMemo, useState } from 'react';
-import katex from 'katex';
-import 'katex/dist/katex.min.css';
+import { hasMath, useKatex } from '../lib/katex';
 import SentenceStream from './StreamSentences';
 
 interface MarkdownRendererProps {
@@ -466,6 +465,9 @@ function CodeBlock({ language, code, onOpenArtifact }: { language: string; code:
 // -----------------------------------------------------------------------------
 
 function MathBlock({ tex, streaming }: { tex: string; streaming?: boolean }) {
+  // KaTeX is a lazy chunk: the first math block triggers the import and the
+  // fallback below shows until it lands.
+  const katex = useKatex(!streaming);
   // While streaming the tex is usually incomplete (and re-parsed per tick):
   // show it raw and render KaTeX once it settles.
   if (streaming) {
@@ -475,16 +477,18 @@ function MathBlock({ tex, streaming }: { tex: string; streaming?: boolean }) {
       </div>
     );
   }
-  try {
-    const html = katex.renderToString(tex, { displayMode: true, throwOnError: false, trust: false });
-    return (
-      <div
-        style={{ margin: '14px 0', padding: '12px 16px', overflowX: 'auto', textAlign: 'center' }}
-        dangerouslySetInnerHTML={{ __html: html }}
-      />
-    );
-  } catch {
-    // Malformed TeX falls through to the plaintext renderer below.
+  if (katex) {
+    try {
+      const html = katex.renderToString(tex, { displayMode: true, throwOnError: false, trust: false });
+      return (
+        <div
+          style={{ margin: '14px 0', padding: '12px 16px', overflowX: 'auto', textAlign: 'center' }}
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+      );
+    } catch {
+      // Malformed TeX falls through to the plaintext renderer below.
+    }
   }
 
   // Fallback math display
@@ -514,15 +518,16 @@ function MathBlock({ tex, streaming }: { tex: string; streaming?: boolean }) {
 // -----------------------------------------------------------------------------
 
 function InlineContent({ text, streaming }: { text: string; streaming?: boolean }) {
+  const katex = useKatex(!streaming && hasMath(text));
   if (!text) return null;
   // Raw text while streaming: inline KaTeX + tokenizing per tick is the
   // hottest cost in a math-heavy reply; full parse happens on settle.
   if (streaming) return <>{text}</>;
-  const elements = parseInline(text);
+  const elements = parseInline(text, katex);
   return <>{elements}</>;
 }
 
-function parseInline(text: string): React.ReactNode[] {
+function parseInline(text: string, katex: ReturnType<typeof useKatex>): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
   // Tokenize regex matching inline code, inline math, links, bold, italic, strikethrough
   const pattern = /(`[^`]+`|\$[^$\n]+\$|!*\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*|_[^_]+_|~~[^~]+~~)/g;
@@ -558,6 +563,7 @@ function parseInline(text: string): React.ReactNode[] {
       // Inline math
       const mathTex = token.slice(1, -1);
       try {
+        if (!katex) throw new Error('katex loading');
         const html = katex.renderToString(mathTex, { displayMode: false, throwOnError: false, trust: false });
         parts.push(<span key={key} dangerouslySetInnerHTML={{ __html: html }} />);
       } catch {

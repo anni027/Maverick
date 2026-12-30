@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import ApertureLogo from './ApertureLogo';
-import { PlusIcon, CheckIcon, PanelIcon, SettingsIcon, EditIcon, TrashIcon, FolderIcon } from './icons';
+import { CheckIcon, SettingsIcon, EditIcon, TrashIcon, FolderIcon } from './icons';
 
 interface SessionSidebarProps {
   sessions: string[];
@@ -15,32 +15,8 @@ interface SessionSidebarProps {
   onToggleSidebar: () => void;
   onToggleWorkspace?: () => void;
   workspaceOpen?: boolean;
-}
-
-/// Group sessions by recency. Session ids embed a millisecond timestamp
-/// (`session-<ms>`); anything unparsable falls into "Earlier" — no
-/// fabricated grouping.
-function groupSessions(sessions: string[]): { label: string; items: string[] }[] {
-  const today: string[] = [];
-  const week: string[] = [];
-  const earlier: string[] = [];
-  const dayMs = 86_400_000;
-  for (const id of sessions) {
-    const m = /^session-(\d+)$/.exec(id);
-    if (m) {
-      const ageDays = (Date.now() - Number(m[1])) / dayMs;
-      if (ageDays < 1) today.push(id);
-      else if (ageDays < 7) week.push(id);
-      else earlier.push(id);
-    } else {
-      earlier.push(id);
-    }
-  }
-  return [
-    { label: 'Today', items: today },
-    { label: 'Previous 7 days', items: week },
-    { label: 'Earlier', items: earlier },
-  ].filter(g => g.items.length > 0);
+  onOpenAgents?: () => void;
+  agentsOpen?: boolean;
 }
 
 export default function SessionSidebar({
@@ -55,11 +31,21 @@ export default function SessionSidebar({
   onToggleSidebar,
   onToggleWorkspace,
   workspaceOpen = false,
+  onOpenAgents,
+  agentsOpen = false,
 }: SessionSidebarProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const historyRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (searchOpen) searchRef.current?.focus();
+  }, [searchOpen]);
 
   useEffect(() => {
     if (editingId && inputRef.current) {
@@ -259,7 +245,7 @@ export default function SessionSidebar({
           className="session-row"
           style={{
             width: '100%',
-            padding: '7px 10px 7px 10px',
+            padding: '8px 12px',
             display: 'flex',
             alignItems: 'center',
             gap: '8px',
@@ -271,7 +257,8 @@ export default function SessionSidebar({
             transition: 'all .12s ease',
             fontFamily: 'inherit',
             textAlign: 'left',
-            // Reserve room for the right-aligned timestamp / hover actions.
+            fontSize: '13.5px',
+            // Reserve room for the hover rename/delete actions.
             paddingRight: '58px',
           }}
           title={`Double-click to rename title\nID: ${id}`}
@@ -279,7 +266,6 @@ export default function SessionSidebar({
           <span
             title={titles?.[id] ? `${titles[id]}\nID: ${id}` : id}
             style={{
-              fontSize: '13px',
               whiteSpace: 'nowrap',
               overflow: 'hidden',
               textOverflow: 'ellipsis',
@@ -291,25 +277,6 @@ export default function SessionSidebar({
             {titles?.[id] || id}
           </span>
         </button>
-        {/^session-(\d+)$/.test(id) && (
-          <span
-            className="session-time mono"
-            style={{
-              position: 'absolute',
-              right: '10px',
-              top: '50%',
-              transform: 'translateY(-50%)',
-              fontSize: '10px',
-              color: 'var(--faint)',
-              pointerEvents: 'none',
-            }}
-          >
-            {new Date(Number(id.slice('session-'.length))).toLocaleTimeString([], {
-              hour: '2-digit',
-              minute: '2-digit',
-            })}
-          </span>
-        )}
 
         <div
           className="session-actions"
@@ -363,65 +330,124 @@ export default function SessionSidebar({
 
   };
 
-  const groups = groupSessions(sessions);
+  // ChatGPT-style single Recents list, filtered by the search field.
+  const q = query.trim().toLowerCase();
+  const recents = q
+    ? sessions.filter(id => (titles?.[id] || id).toLowerCase().includes(q))
+    : sessions;
 
   return (
     <aside style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, background: 'transparent', padding: '10px' }}>
-      {/* Brand & collapse header */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 6px 14px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <span
-            style={{
-              width: 34, height: 34, borderRadius: 12, background: 'var(--panel-3)',
-              border: '1px solid var(--line)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-              boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.5)',
-            }}
-          >
-            <ApertureLogo size={20} />
-          </span>
-          <div style={{ lineHeight: 1.15 }}>
-            <div style={{ fontWeight: 650, fontSize: '14px', letterSpacing: '-0.02em', color: 'var(--text)' }}>
-              Maverick
-            </div>
-            <div className="mono" style={{ fontSize: '9.5px', color: 'var(--faint)', letterSpacing: '0.08em', textTransform: 'uppercase' }}>
-              Agent workspace
-            </div>
-          </div>
+      {/* Header — ChatGPT-style: brand left, search + collapse right */}
+      <div className="mv-flyout-head">
+        <div className="mv-flyout-brand">
+          <ApertureLogo size={22} />
+          <span className="mv-flyout-brand__name">Maverick</span>
+          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ color: 'var(--faint)' }}>
+            <path d="M2.5 4.5 6 8l3.5-3.5" />
+          </svg>
         </div>
-
-        <button
-          className="btn-ghost btn-ico"
-          onClick={onToggleSidebar}
-          aria-label="Close sidebar"
-          title="Close sidebar"
-          style={{ color: 'var(--muted)', padding: '6px' }}
-        >
-          <PanelIcon size={15} />
-        </button>
+        <div className="mv-flyout-head-actions">
+          <button
+            type="button"
+            className="mv-flyout-icon"
+            aria-label="Search chats"
+            aria-expanded={searchOpen}
+            data-on={searchOpen ? '' : undefined}
+            onClick={() => setSearchOpen(v => !v)}
+            title="Search chats"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="mv-flyout-icon"
+            onClick={onToggleSidebar}
+            aria-label="Close menu"
+            title="Close menu"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <path d="M15 4v16" />
+            </svg>
+          </button>
+        </div>
       </div>
 
-      {/* New chat */}
-      <div style={{ padding: '0 2px 12px' }}>
-        <button type="button" onClick={onNew} className="mv-new-chat">
-          <PlusIcon size={15} />
+      {/* Search field (toggled) */}
+      {searchOpen && (
+        <div className="mv-flyout-search">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <input
+            ref={searchRef}
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Escape') { setSearchOpen(false); setQuery(''); }
+            }}
+            placeholder="Search chats…"
+            aria-label="Search chats"
+            spellCheck={false}
+          />
+        </div>
+      )}
+
+      {/* Icon nav — ChatGPT-style rows: pen, clock, folder, agents, settings */}
+      <div className="mv-flyout-nav">
+        <button type="button" className="mv-nav-item" onClick={onNew}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M12 20h8" />
+            <path d="M16.2 3.8a2.1 2.1 0 0 1 3 3L8.4 17.6 4.5 19l1.4-3.9z" />
+          </svg>
           <span>New chat</span>
         </button>
-      </div>
-
-      {/* Quick nav */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, padding: '0 2px 12px' }}>
         <button
           type="button"
           className="mv-nav-item"
-          data-active={workspaceOpen ? '' : undefined}
+          onClick={() => historyRef.current?.scrollIntoView({ block: 'start' })}
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="8.5" />
+            <path d="M12 7.2v5.1l3.2 1.9" />
+          </svg>
+          <span style={{ flex: 1 }}>Chats</span>
+        </button>
+        <button
+          type="button"
+          className="mv-nav-item"
+          data-active={workspaceOpen && !agentsOpen ? '' : undefined}
           onClick={onToggleWorkspace}
         >
-          <FolderIcon size={15} />
+          <FolderIcon size={16} />
           <span style={{ flex: 1 }}>Workspace</span>
-          <span className="mono" style={{ fontSize: '9.5px', color: 'var(--faint)' }}>{workspaceOpen ? 'on' : 'off'}</span>
+          {workspaceOpen && !agentsOpen && (
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true" style={{ color: 'var(--faint)' }}>
+              <path d="M3.5 8.5 6.5 11.5 12.5 5" />
+            </svg>
+          )}
+        </button>
+        <button
+          type="button"
+          className="mv-nav-item"
+          data-active={agentsOpen ? '' : undefined}
+          onClick={onOpenAgents}
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <rect x="4" y="4" width="6.2" height="6.2" rx="1.5" />
+            <rect x="13.8" y="4" width="6.2" height="6.2" rx="1.5" />
+            <rect x="4" y="13.8" width="6.2" height="6.2" rx="1.5" />
+            <rect x="13.8" y="13.8" width="6.2" height="6.2" rx="1.5" />
+          </svg>
+          <span>Agents</span>
         </button>
         <button type="button" className="mv-nav-item" onClick={onOpenSettings}>
-          <SettingsIcon size={15} />
+          <SettingsIcon size={16} />
           <span>Settings</span>
         </button>
       </div>
@@ -430,28 +456,22 @@ export default function SessionSidebar({
         <div style={{ height: 1, background: 'var(--line)' }} />
       </div>
 
-      {/* Grouped history */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: '12px 4px 12px' }}>
-        {groups.length === 0 ? (
-          <div style={{ padding: '32px 12px', textAlign: 'center' }}>
+      {/* Recents — plain text rows, ChatGPT-style */}
+      <div ref={historyRef} className="mv-flyout-recents">
+        <div className="mv-flyout-section mono">Recents</div>
+        {recents.length === 0 ? (
+          <div className="mv-flyout-empty">
             <div style={{ fontSize: '13px', color: 'var(--muted)' }}>
-              No chats yet
+              {q ? 'No matches' : 'No chats yet'}
             </div>
             <div className="mono" style={{ fontSize: '10.5px', color: 'var(--faint)', marginTop: 4 }}>
-              Start one above
+              {q ? 'Try another search' : 'Start one with New chat'}
             </div>
           </div>
         ) : (
-          groups.map(group => (
-            <div key={group.label} style={{ marginBottom: 16 }}>
-              <div style={{ padding: '6px 10px 6px', fontSize: '10px', fontWeight: 650, color: 'var(--faint)', letterSpacing: '0.08em', textTransform: 'uppercase' }}>
-                {group.label}
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                {group.items.map(renderRow)}
-              </div>
-            </div>
-          ))
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+            {recents.map(renderRow)}
+          </div>
         )}
       </div>
 

@@ -613,7 +613,7 @@ export default function Settings({ isOpen, onClose, sessionId, providers, curren
 
   return (
     <div style={{position:'fixed', inset:0, background:'rgba(0, 0, 0, 0.40)', backdropFilter:'blur(10px)', display:'flex', alignItems:'center', justifyContent:'center', zIndex:100, padding:'16px'}}>
-      <div ref={panelRef} onClick={e=>e.stopPropagation()} style={{width: panelSize ? `${panelSize.w}px` : '100%', maxWidth:'min(960px, calc(100vw - 32px))', minWidth:'340px', height: panelSize ? `${panelSize.h}px` : 'min(760px, calc(100vh - 32px))', maxHeight:'calc(100vh - 32px)', minHeight:'360px', position:'relative', display:'flex', flexDirection:'column', background:'var(--surface)', border:'1px solid var(--line)', borderRadius:'28px', overflow:'hidden', boxShadow:'0 40px 80px -40px rgba(0,0,0,0.40), inset 0 1px 0 rgba(255,255,255,0.5)'}}>
+      <div ref={panelRef} className="mv-settings-panel" onClick={e=>e.stopPropagation()} style={{width: panelSize ? `${panelSize.w}px` : '100%', maxWidth:'min(1200px, calc(100vw - 32px))', minWidth:'340px', height: panelSize ? `${panelSize.h}px` : 'min(760px, calc(100vh - 32px))', maxHeight:'calc(100vh - 32px)', minHeight:'360px', position:'relative', display:'flex', flexDirection:'column', background:'var(--surface)', border:'1px solid var(--line)', borderRadius:'28px', overflow:'hidden', boxShadow:'0 40px 80px -40px rgba(0,0,0,0.40), inset 0 1px 0 rgba(255,255,255,0.5)'}}>
         <div style={{flexShrink:0, padding:'18px 22px', borderBottom:'1px solid var(--line)', display:'flex', justifyContent:'space-between', alignItems:'center', background:'var(--panel-2)'}}>
           <div>
             <div style={{fontWeight:650, fontSize:'15px', letterSpacing:'-0.01em'}}>Settings</div>
@@ -1460,15 +1460,18 @@ export default function Settings({ isOpen, onClose, sessionId, providers, curren
           <button onClick={onClose} style={{borderRadius:'999px', background:'var(--text)', color:'var(--bg)', borderColor:'var(--text)'}}>Done</button>
         </div>
         <div
+          className="mv-settings-resize"
           onPointerDown={startPanelResize}
-          title="Drag to resize"
+          role="separator"
+          aria-label="Resize settings window"
+          title="Drag to resize settings"
           style={{
-            position:'absolute', right:0, bottom:0, width:'28px', height:'28px',
+            position:'absolute', right:0, bottom:0, width:'34px', height:'34px',
             cursor:'nwse-resize', zIndex:5, display:'flex', alignItems:'flex-end', justifyContent:'flex-end',
-            padding:'6px', touchAction:'none',
+            padding:'7px', touchAction:'none', color:'var(--muted)',
           }}
         >
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="var(--muted)" strokeWidth="1.5" strokeLinecap="round">
+          <svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
             <path d="M11 1 L1 11 M11 5 L5 11 M11 9 L9 11" />
           </svg>
         </div>

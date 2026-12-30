@@ -1,17 +1,19 @@
-import { useEffect, useRef, useState, useCallback, type PointerEvent as ReactPointerEvent } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import Chat from './components/Chat';
 import SessionSidebar from './components/SessionSidebar';
 import RightDock from './components/RightDock';
-import ModelPresetBadge from './components/ModelPresetBadge';
-import Settings from './components/Settings';
+import IconRail from './components/IconRail';
 import ApertureLogo from './components/ApertureLogo';
-import { PanelIcon, SettingsIcon, PlusIcon } from './components/icons';
 import { type RunStatusData } from './components/RunStatusBar';
 import { Artifact, ProviderInfo, SubagentRunState, UiConfig, DEFAULT_UI_CONFIG, ModelPreset } from './types';
 import { useTheme, type ThemeMode } from './hooks/useTheme';
-import { generateGenUiPrompt } from './openui/library';
+
+
+// Settings is a 1.5k-line panel that only opens on demand: keep it (and its
+// dependencies) out of the startup bundle.
+const Settings = lazy(() => import('./components/Settings'));
 
 export default function App() {
   // No placeholder id: a fake default would make `init_session` create a real
@@ -23,9 +25,23 @@ export default function App() {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [selectedProvider, setSelectedProvider] = useState('');
   const [tools, setTools] = useState<string[]>([]);
-  const [showSidebar, setShowSidebar] = useState(true);
-  // Right-hand workspace panel (files/artifacts). Default open on wide windows.
-  const [showWorkspace, setShowWorkspace] = useState(() => window.innerWidth >= 1180);
+  // Chat-history flyout (opened from the slim icon rail; closed by default so
+  // the canvas stays as clean as the reference layout).
+  const [showSessions, setShowSessions] = useState(false);
+  // Escape closes the side menu (the scrim and the header X do too).
+  useEffect(() => {
+    if (!showSessions) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowSessions(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showSessions]);
+  // Right-hand workspace/agents dock: open by default (manage agents, files,
+  // usage) and auto-opens when a preview artifact appears.
+  const [showWorkspace, setShowWorkspace] = useState(true);
+  // Which right-dock tab is active (kept here so the rail can highlight it).
+  const [dockTab, setDockTab] = useState<'workspace' | 'agents'>('workspace');
   // Shared artifact preview state, rendered docked right above Workspace.
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
@@ -37,36 +53,6 @@ export default function App() {
   useEffect(() => {
     if (artifactOpen) setShowWorkspace(true);
   }, [artifactOpen]);
-  // Sidebar width: drag the right edge to resize (180–480px), persisted.
-  const [sidebarWidth, setSidebarWidth] = useState(() => {
-    try {
-      const w = Number(localStorage.getItem('maverick.sidebarWidth'));
-      if (Number.isFinite(w) && w >= 180 && w <= 480) return w;
-    } catch { /* storage unavailable */ }
-    return 260;
-  });
-  const startSidebarResize = (e: ReactPointerEvent) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startW = sidebarWidth;
-    const min = 180;
-    const max = Math.min(480, Math.max(min, window.innerWidth - 320));
-    const clamp = (x: number) => Math.round(Math.min(max, Math.max(min, startW + x)));
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-    const onMove = (ev: PointerEvent) => setSidebarWidth(clamp(ev.clientX - startX));
-    const onUp = (ev: PointerEvent) => {
-      document.removeEventListener('pointermove', onMove);
-      document.removeEventListener('pointerup', onUp);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      const w = clamp(ev.clientX - startX);
-      setSidebarWidth(w);
-      try { localStorage.setItem('maverick.sidebarWidth', String(w)); } catch { /* ignore */ }
-    };
-    document.addEventListener('pointermove', onMove);
-    document.addEventListener('pointerup', onUp);
-  };
   const [showSettings, setShowSettings] = useState(false);
   const [isInitialized, setIsInitialized] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
@@ -123,9 +109,13 @@ export default function App() {
     try {
       const ui = await invoke<Partial<UiConfig>>('get_ui_config').catch(() => ({} as Partial<UiConfig>));
       const enabled = { ...DEFAULT_UI_CONFIG, ...ui }.generative_ui !== false;
+      // The component catalog is large: only load it when the prompt is built.
+      const instructions = enabled
+        ? (await import('./openui/library')).generateGenUiPrompt()
+        : null;
       await invoke('set_generative_ui_prompt', {
         session_id: session,
-        instructions: enabled ? generateGenUiPrompt() : null,
+        instructions,
       });
     } catch (e) {
       // A missing loop (init still in flight) resolves via the direct
@@ -145,7 +135,7 @@ export default function App() {
 
   // Theme: UiConfig.theme (config.toml) is the source of truth; push it into
   // ThemeProvider, which applies the `dark` class + localStorage mirror.
-  const { setMode } = useTheme();
+  const { setMode, resolved: resolvedTheme, toggle: toggleTheme } = useTheme();
   useEffect(() => {
     const t = uiConfig.theme;
     setMode(t === 'light' || t === 'dark' || t === 'system' ? (t as ThemeMode) : 'light');
@@ -381,6 +371,15 @@ export default function App() {
     return () => window.removeEventListener('model-select', onModelSelect);
   }, [handleProviderChange]);
 
+  // Chat's grouped model picker writes the chosen model onto its provider;
+  // reload the registry so the composer label and reasoning profile reflect it.
+  useEffect(() => {
+    const onProvidersChanged = () => void refreshProviders();
+    window.addEventListener('maverick:providers-changed', onProvidersChanged);
+    return () => window.removeEventListener('maverick:providers-changed', onProvidersChanged);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const refreshProviders = async () => {
     try {
       const pl = await invoke<ProviderInfo[]>('list_providers');
@@ -435,94 +434,108 @@ export default function App() {
   )?.id;
 
   return (
-    <div className="mv-shell">
-      {showSidebar && (
-        <div className="mv-sidebar-card liquid-glass" style={{ width: sidebarWidth, minWidth: sidebarWidth }}>
-          <div className="sidebar-resize" onPointerDown={startSidebarResize} role="separator" aria-orientation="vertical" aria-label="Resize sidebar" />
+    <div className="mv-shell mv-minimal">
+      {/* Expanded sidebar sits IN the layout (like ChatGPT): it replaces the
+          icon rail and compresses the chat instead of overlaying it. */}
+      {showSessions ? (
+        <div className="mv-sessions-panel" role="region" aria-label="Chat history">
           <SessionSidebar
             sessions={sessions}
             titles={titles}
             currentSession={sessionId}
-            onSelect={handleSelectSession}
-            onNew={handleNewSession}
+            onSelect={id => {
+              handleSelectSession(id);
+              setShowSessions(false);
+            }}
+            onNew={() => {
+              handleNewSession();
+              setShowSessions(false);
+            }}
             onDelete={handleDeleteSession}
             onRenameTitle={handleRenameTitle}
-            onOpenSettings={()=>setShowSettings(true)}
-            onToggleSidebar={()=>setShowSidebar(false)}
-            onToggleWorkspace={()=>setShowWorkspace(v => !v)}
+            onOpenSettings={() => {
+              setShowSettings(true);
+              setShowSessions(false);
+            }}
+            onToggleSidebar={() => setShowSessions(false)}
+            onToggleWorkspace={() => setShowWorkspace(v => !v)}
             workspaceOpen={showWorkspace}
+            onOpenAgents={() => {
+              setDockTab('agents');
+              setShowWorkspace(true);
+              setShowSessions(false);
+            }}
+            agentsOpen={showWorkspace && dockTab === 'agents'}
           />
         </div>
+      ) : (
+        <IconRail
+          sessionsOpen={false}
+          onToggleSessions={() => setShowSessions(true)}
+          onNew={() => {
+            setShowSessions(false);
+            handleNewSession();
+          }}
+          onToggleWorkspace={() => {
+            // Rail toggle: open workspace, switch to it, or close it if already
+            // showing. Never just flips a tab off when another tab is active.
+            if (showWorkspace && dockTab === 'workspace') setShowWorkspace(false);
+            else {
+              setDockTab('workspace');
+              setShowWorkspace(true);
+            }
+          }}
+          onOpenAgents={() => {
+            if (showWorkspace && dockTab === 'agents') setShowWorkspace(false);
+            else {
+              setDockTab('agents');
+              setShowWorkspace(true);
+            }
+          }}
+          onOpenSettings={() => setShowSettings(true)}
+          workspaceOpen={showWorkspace}
+          agentsOpen={showWorkspace && dockTab === 'agents'}
+        />
       )}
 
-      <div className="mv-main">
-        <header className="mv-header-card liquid-glass">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-            {!showSidebar && (
-              <button
-                className="btn-ghost btn-ico"
-                onClick={()=>setShowSidebar(true)}
-                aria-label="Open sidebar"
-                title="Open sidebar"
-                style={{ color: 'var(--muted)' }}
-              >
-                <PanelIcon size={16} />
-              </button>
+      <main className="mv-main">
+        <div className="mv-top-actions">
+          <button
+            type="button"
+            className="mv-icon-btn"
+            data-on={showWorkspace ? '' : undefined}
+            onClick={() => setShowWorkspace(v => !v)}
+            aria-label={showWorkspace ? 'Hide workspace and agents panel' : 'Show workspace and agents panel'}
+            aria-pressed={showWorkspace}
+            title={showWorkspace ? 'Hide panel' : 'Show panel'}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <path d="M15 4v16" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="mv-icon-btn"
+            onClick={toggleTheme}
+            aria-label={resolvedTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            title={resolvedTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          >
+            {resolvedTheme === 'dark' ? (
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42" />
+              </svg>
+            ) : (
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z" />
+              </svg>
             )}
-            <ModelPresetBadge
-              providers={visibleProviders.length?visibleProviders:providers}
-              selected={selectedProvider}
-              presets={presets}
-              activePresetId={activePresetId}
-              onApplyPreset={applyPreset}
-              onDeletePreset={deletePreset}
-              onSavePreset={() => setPresetDialog({ open: true, name: '' })}
-              onOpenSettings={()=>setShowSettings(true)}
-            />
-          </div>
-
-          <div className="mv-header-title" title={titles[sessionId] || sessionId || 'New chat'}>
-            {titles[sessionId] || sessionId || 'New chat'}
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <button
-              type="button"
-              className="btn-ghost btn-ico"
-              onClick={()=>setShowWorkspace(v => !v)}
-              aria-label={showWorkspace ? 'Hide workspace panel' : 'Show workspace panel'}
-              title={showWorkspace ? 'Hide workspace' : 'Show workspace'}
-              data-on={showWorkspace ? '' : undefined}
-              style={{ color: showWorkspace ? 'var(--accent)' : 'var(--muted)', borderColor: showWorkspace ? 'var(--accent-border)' : 'var(--line)', background: showWorkspace ? 'var(--accent-dim)' : 'transparent' }}
-            >
-              <PanelIcon size={16} />
-            </button>
-            {!showSidebar && (
-              <button
-                type="button"
-                className="btn-ghost btn-ico"
-                onClick={handleNewSession}
-                aria-label="New chat"
-                title="New chat"
-                style={{ color: 'var(--muted)' }}
-              >
-                <PlusIcon size={16} />
-              </button>
-            )}
-            <button
-              className="btn-ghost btn-ico"
-              onClick={()=>setShowSettings(true)}
-              aria-label="Settings"
-              title="Settings"
-              style={{ color: 'var(--muted)' }}
-            >
-              <SettingsIcon size={16} />
-            </button>
-          </div>
-        </header>
+          </button>
+        </div>
 
         <div className="mv-content">
-          <div className="mv-chat-card liquid-glass">
+          <div className="mv-chat-card">
             <Chat
               sessionId={sessionId}
               onAddMcp={handleAddMcp}
@@ -555,6 +568,8 @@ export default function App() {
               artifactOpen={artifactOpen}
               subagentRuns={subagentRuns}
               providers={visibleProviders.length ? visibleProviders : providers}
+              tab={dockTab}
+              onTabChange={setDockTab}
               onSelectArtifact={setActiveArtifactId}
               onCloseTab={id => {
                 setArtifacts(prev => {
@@ -576,8 +591,7 @@ export default function App() {
             />
           )}
         </div>
-      </div>
-
+      </main>
 
       {/* Save-as-preset name dialog */}
       {presetDialog.open && (
@@ -620,6 +634,7 @@ export default function App() {
         </div>
       )}
 
+      <Suspense fallback={null}>
       <Settings
         isOpen={showSettings}
         onClose={()=>setShowSettings(false)}
@@ -637,6 +652,7 @@ export default function App() {
         runSummary={runSummary}
         runTotals={runTotals}
       />
+      </Suspense>
     </div>
   );
 }

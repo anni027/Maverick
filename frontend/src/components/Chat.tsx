@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { Message, AgentEventType, AgentFileEvent, Artifact, PendingBatch, SubagentRunState, UiConfig, ProviderInfo, ReasoningProfile, ModelPreset } from '../types';
@@ -6,18 +6,23 @@ import { recordAgentFile } from '../agentFiles';
 import { artifactLanguageForPath } from '../types';
 import { type RunStatusData } from './RunStatusBar';
 import ApertureLogo from './ApertureLogo';
-import ShinyText from './ShinyText';
 import { ChevronIcon, CopyIcon, CheckIcon } from './icons';
 import MarkdownRenderer from './MarkdownRenderer';
 import ComposerPlusMenu, { Attachment, fmtBytes } from './ComposerPlusMenu';
+import WorkspacePicker from './WorkspacePicker';
 import PromptBar, { PromptBarModel } from './PromptBar';
 import QuestionCard from './QuestionCard';
-import LiquidGlass from './LiquidGlass';
 import SubagentGroup from './SubagentCard';
 import ThoughtLine from './ThoughtLine';
 import CallChip, { CallChipIcon } from './CallChip';
 import { OpenUiBlock, splitOpenUiSegments, MarkdownProseBlock, type ActionEvent as OpenUiActionEvent } from '../openui/library';
-import { EmailDraftBlock, isEmailDraftCode } from '../openui/email-drafts';
+import { isEmailDraftCode } from '../openui/email-routing';
+
+// react-email + prismjs are ~700 kB and only needed once a draft is on screen:
+// the renderer is a lazy chunk, the routing check stays eager and dependency-free.
+const EmailDraftBlock = lazy(() =>
+  import('../openui/email-drafts').then((module) => ({ default: module.EmailDraftBlock })),
+);
 
 /** Assistant body: EVERYTHING renders through the OpenUI pipeline — prose as
  *  the `Markdown` component (`root = Markdown()` + text via context), fenced
@@ -63,7 +68,9 @@ function AssistantContent({ content, streaming, genUiEnabled, onOpenArtifact, on
         // Email drafts render with the react-email library; everything else
         // with the Maverick component library.
         return isEmailDraftCode(seg.body) ? (
-          <EmailDraftBlock key={i} code={seg.body} isStreaming={streaming ?? false} onAction={onOpenUiAction} />
+          <Suspense key={i} fallback={null}>
+            <EmailDraftBlock code={seg.body} isStreaming={streaming ?? false} onAction={onOpenUiAction} />
+          </Suspense>
         ) : (
           <OpenUiBlock key={i} code={seg.body} isStreaming={streaming ?? false} onAction={onOpenUiAction} />
         );
@@ -90,25 +97,28 @@ const EFFORT_LABELS: Record<string, string> = {
 };
 const effortLabel = (wire: string): string => EFFORT_LABELS[wire] ?? wire;
 
-/// Home-screen headline pool — one playful line per session, shuffled on click.
-const FUN_HEADLINES: string[] = [
-  "Let's noodle.",
-  "What's cooking?",
-  'Fresh chat, fresh chaos.',
-  'Got a wild idea?',
-  'Spill it — what are we building?',
-  'Whatcha thinking about?',
-  'Okay, what are we breaking today?',
-  'Type something. Or everything.',
-  'Ideas? I have coffee.',
-  "Let's make a productive mess.",
+/// Home-screen greeting pool — one is chosen at random for each new session.
+const READY_GREETINGS: string[] = [
+  'Ready when you are.',
+  "What's on your mind?",
+  'Where should we start?',
+  "Let's build something.",
+  'What are we working on?',
+  'Give me a task.',
+  'Pick a problem, any problem.',
+  'Your move.',
+  "I'm listening.",
+  'How can I help today?',
+  'Let’s get into it.',
+  'What should we make?',
+  'Point me at the work.',
 ];
 
-const pickHeadline = (exclude?: string): string => {
-  if (FUN_HEADLINES.length <= 1) return FUN_HEADLINES[0] ?? '';
-  let next = FUN_HEADLINES[Math.floor(Math.random() * FUN_HEADLINES.length)] ?? '';
+const pickReadyGreeting = (exclude?: string): string => {
+  if (READY_GREETINGS.length <= 1) return READY_GREETINGS[0] ?? '';
+  let next = READY_GREETINGS[Math.floor(Math.random() * READY_GREETINGS.length)] ?? '';
   while (exclude !== undefined && next === exclude) {
-    next = FUN_HEADLINES[Math.floor(Math.random() * FUN_HEADLINES.length)] ?? '';
+    next = READY_GREETINGS[Math.floor(Math.random() * READY_GREETINGS.length)] ?? '';
   }
   return next;
 };
@@ -222,7 +232,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   // gateways, kind default otherwise). Unsupported models get an empty list,
   // which hides the slider entirely.
   const [efforts, setEfforts] = useState<string[]>(DEFAULT_EFFORTS);
-  const [profile, setProfile] = useState<ReasoningProfile | null>(null);
+  const [, setProfile] = useState<ReasoningProfile | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   // The `agent-event` listener closure binds once per session switch, so
   // async continuations must read live values through these ref mirrors —
@@ -234,7 +244,16 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   const prevSessionIdRef = useRef('');
   const uiRef = useRef(ui);
   uiRef.current = ui;
+  // Home-screen greeting: one of a pool, re-randomized per session.
+  const [readyGreeting, setReadyGreeting] = useState(() => pickReadyGreeting());
+  useEffect(() => {
+    setReadyGreeting(pickReadyGreeting());
+  }, [sessionId]);
   const [showMcpDialog, setShowMcpDialog] = useState(false);
+  // Workspace file chosen from the composer picker; included with the next
+  // message as a path reference (no copy needed — tools read it in place).
+  const [workspacePick, setWorkspacePick] = useState<string | null>(null);
+  const [workspaceRoot, setWorkspaceRoot] = useState('');
   const [mcpName, setMcpName] = useState('');
   const [mcpCommand, setMcpCommand] = useState('');
   const [mcpArgs, setMcpArgs] = useState('');
@@ -299,31 +318,143 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
       return (p.effort || '') === (effort || '');
     }) ?? null;
 
-  // Composer model list, memoized: rebuilding it per render (10x/sec while
+  // Per-provider model catalogs for the grouped composer picker. Fetched lazily
+  // whenever the provider set changes; a provider with no live catalog falls
+  // back to its single configured model. Cache is keyed by provider id + base
+  // url so switching providers doesn't refetch on every render.
+  type CatalogModel = {
+    id: string;
+    name?: string;
+    context_length?: number;
+    is_free?: boolean;
+    efforts?: string[];
+    supported_parameters?: string[];
+  };
+  const [catalogs, setCatalogs] = useState<Record<string, CatalogModel[]>>({});
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      const next: Record<string, CatalogModel[]> = {};
+      await Promise.all(
+        providers.map(async p => {
+          try {
+            const list = await invoke<CatalogModel[]>('list_kilo_models', {
+              provider_id: p.id,
+              base_url: p.config?.baseUrl ?? null,
+              api_key: null,
+            });
+            if (Array.isArray(list) && list.length > 0) next[p.id] = list;
+          } catch {
+            /* provider has no model catalog endpoint; fall back to its model */
+          }
+        }),
+      );
+      if (alive) setCatalogs(next);
+    };
+    void load();
+    return () => {
+      alive = false;
+    };
+    // Only refetch when the provider identities/models change, not on every
+    // provider object identity churn.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [providers.map(p => `${p.id}:${p.config?.baseUrl ?? ''}:${p.model}`).join('|')]);
+
+  // Choosing a catalog model persists it onto its provider (merging base_url /
+  // kind) then asks App to re-init the loop with that provider so the next
+  // turn actually runs on the chosen model. `effort` (wire tier) is selected
+  // inline in the picker and pushed to the composer so the next send uses it.
+  const chooseCatalogModel = async (providerId: string, modelId: string, effort?: string) => {
+    if (effort) {
+      setEffort(effortLabel(effort));
+    }
+    // Effort-only change on the already-active model: nothing to persist and
+    // no loop re-init. Dragging the reasoning slider used to fire the full
+    // get/set/init sequence on every tick, whose racing profile refreshes
+    // cleared the tier we had just picked.
+    const active = providers.find(p => p.id === providerId);
+    if (providerId === selectedProvider && active?.model === modelId) return;
+    try {
+      const cur = await invoke<{ base_url?: string | null; kind?: string | null } | null>(
+        'get_provider_settings',
+        { provider_id: providerId },
+      );
+      await invoke('set_provider_settings', {
+        provider_id: providerId,
+        base_url: cur?.base_url ?? null,
+        model: modelId,
+        kind: cur?.kind ?? null,
+      });
+      if (providerId !== selectedProvider) {
+        onProviderChange(providerId);
+      } else {
+        // Same provider, new model — re-init so the live loop picks it up.
+        try {
+          await invoke('init_session', { session_id: sessionId, provider_id: providerId });
+        } catch { /* loop will re-resolve on next send */ }
+      }
+      // Also refresh provider list (model label in the bar) without waiting
+      // for Settings to reopen.
+      window.dispatchEvent(new CustomEvent('maverick:providers-changed'));
+    } catch (e) {
+      alert(String(e));
+    }
+  };
+
+  // Composer model catalog, memoized: rebuilding it per render (10x/sec while
   // streaming) busts PromptBar's internal memo and re-renders the menu.
-  const composerModels = useMemo<PromptBarModel[]>(() => [
-    ...presets.map<PromptBarModel>(p => ({
-      key: `preset:${p.id}`,
-      name: p.name,
-      tag: p.model,
-      description: `${providers.find(x => x.id === p.provider_id)?.name ?? p.provider_id} · ${p.effort || 'default effort'}`,
-    })),
-    ...providers.map<PromptBarModel>(p => ({
-      key: p.id,
-      name: p.name,
-      tag: p.model,
-      description:
-        p.id === selectedProvider
-          ? profile
-            ? profile.supported
-              ? `Reasoning: ${efforts.join(' · ')}`
-              : 'No reasoning effort'
-            : undefined
-          : p.supports_reasoning_effort
-            ? 'Reasoning models supported'
-            : undefined,
-    })),
-  ], [presets, providers, selectedProvider, profile, efforts]);
+  // Grouped: one section per provider (plus a Presets section) with all the
+  // models that provider offers, so selecting a model is one click.
+  const composerModels = useMemo<PromptBarModel[]>(() => {
+    const rows: PromptBarModel[] = [];
+    if (presets.length > 0) {
+      for (const p of presets) {
+        rows.push({
+          key: `preset:${p.id}`,
+          name: p.name,
+          tag: p.model,
+          group: 'Presets',
+          description: `${providers.find(x => x.id === p.provider_id)?.name ?? p.provider_id} · ${p.effort || 'default effort'}`,
+        });
+      }
+    }
+    for (const p of providers) {
+      const catalog = catalogs[p.id];
+      if (catalog && catalog.length > 0) {
+        for (const m of catalog) {
+          const isCurrent = p.id === selectedProvider && m.id === p.model;
+          const badges: string[] = [];
+          if (m.context_length) badges.push(`${Math.round(m.context_length / 1000)}k`);
+          if (m.is_free) badges.push('free');
+          rows.push({
+            key: `model:${p.id}:${m.id}`,
+            name: m.id,
+            tag: badges.join(' · '),
+            group: p.name,
+            description: isCurrent ? 'current' : m.name && m.name !== m.id ? m.name : undefined,
+            search: `${m.id} ${m.name ?? ''} ${p.name}`,
+            efforts: m.efforts?.length ? m.efforts : undefined,
+            providerId: p.id,
+          });
+        }
+      } else {
+        rows.push({
+          key: `model:${p.id}:${p.model}`,
+          name: p.model || p.name,
+          tag: 'configured',
+          group: p.name,
+          description: p.name,
+          search: `${p.model} ${p.name}`,
+        });
+      }
+    }
+    return rows;
+  }, [presets, providers, selectedProvider, catalogs]);
+
+  // Current selection key in the grouped catalog (matches `composerModels`).
+  const activeModelKey = activePreset
+    ? `preset:${activePreset.id}`
+    : `model:${selectedProvider}:${providers.find(p => p.id === selectedProvider)?.model ?? ''}`;
 
   // Visible transcript rows, memoized: the filter allocated a new array per
   // render (~10x/sec while streaming) even when nothing changed.
@@ -357,12 +488,6 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   // an older render.
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
-  // Home-screen headline: a fresh playful line whenever the session changes;
-  // clicking the headline shuffles to another one.
-  const [greeting, setGreeting] = useState(() => pickHeadline());
-  useEffect(() => {
-    setGreeting(pickHeadline());
-  }, [sessionId]);
   // Per-session memory kill-switch (composer + menu). Loop-local on the
   // backend: re-sync whenever the visible session changes so a fresh loop
   // (new/reopened session) picks up this session's choice.
@@ -1324,7 +1449,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
   };
 
   const handleSend = async (draft: string) => {
-    if ((!draft.trim() && !attachments.length) || busy) return;
+    if ((!draft.trim() && !attachments.length && !workspacePick) || busy) return;
     // Images ride as inline multimodal parts (not fenced text); every other
     // attachment (text, link context, staged file notes) serializes as a
     // fenced block, prompt context first, ask last.
@@ -1338,7 +1463,13 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
           : `[Attached file: ${a.name}]\n\`\`\`\n${a.content}\n\`\`\``,
       )
       .join('\n\n');
-    const text = blocks ? `${blocks}\n\n${draft.trim()}` : draft;
+    // Workspace picker: reference the file in place so the agent reads it with
+    // its workspace tools instead of duplicating its bytes into the prompt.
+    const workspaceBlock = workspacePick
+      ? `[Workspace file: ${workspacePick}] — inspect this file in the workspace before answering.`
+      : '';
+    const context = [workspaceBlock, blocks].filter(Boolean).join('\n\n');
+    const text = context ? `${context}\n\n${draft.trim()}` : draft;
     const sentSession = sessionId;
     const userMessage: Message = { id: `msg-${Date.now()}`, role: 'user', content: text, timestamp: new Date() };
     const assistantId = `asst-${Date.now()}`;
@@ -1354,6 +1485,7 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
     setMessages(prev => [...prev, userMessage, assistantMessage]);
     setInput('');
     setAttachments([]);
+    setWorkspacePick(null);
     setIsLoading(true);
     setRunSessionId(sentSession);
     runSessionIdRef.current = sentSession;
@@ -1651,69 +1783,15 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
       >
         <div
           className="thread-composer-surface"
-          style={{ width: '100%', maxWidth: '768px', display: 'flex', flexDirection: 'column', gap: isEmptyState ? '18px' : '8px' }}
+          style={{ width: '100%', maxWidth: '768px', display: 'flex', flexDirection: 'column', gap: isEmptyState ? '30px' : '10px' }}
         >
           {isEmptyState && (
-            <LiquidGlass
-              variant="soft"
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                gap: '16px',
-                textAlign: 'center',
-                padding: '26px 22px',
-                borderRadius: '24px',
-                maxWidth: '560px',
-              }}
-            >
-              <div style={{
-                width:'64px', height:'64px', borderRadius:'22px',
-                background:'var(--accent-gradient)',
-                boxShadow:'0 24px 48px -24px rgba(0,0,0,.65), inset 0 1px 0 rgba(255,255,255,.4)',
-                display:'flex', alignItems:'center', justifyContent:'center', color:'var(--accent-on)',
-              }}>
-                <ApertureLogo size={34} />
+            <div className="mv-ready">
+              <div className="mv-ready-logo" aria-hidden="true">
+                <ApertureLogo size={42} />
               </div>
-              <div
-                onClick={() => setGreeting(prev => pickHeadline(prev))}
-                title="Click for another"
-                style={{ cursor:'pointer', userSelect:'none' }}
-              >
-                <ShinyText
-                  text={greeting}
-                  color="var(--text)"
-                  shineColor="var(--accent-2)"
-                  spread={120}
-                  speed={3}
-                  direction="left"
-                  className="text-[32px] font-semibold tracking-[-0.03em] leading-[1.15]"
-                />
-              </div>
-              <div className="mono" style={{ fontSize:'11px', color:'var(--faint)', letterSpacing:'0.02em', marginTop:'-6px' }}>
-                Ask anything, run tools, or point me at your workspace.
-              </div>
-              <div style={{ display:'flex', flexWrap:'wrap', justifyContent:'center', gap:'8px', marginTop:'2px' }}>
-                {[
-                  'Summarize this workspace',
-                  'Fix my last build error',
-                  'Draft a new Tauri command',
-                ].map(s => (
-                  <button
-                    key={s}
-                    type="button"
-                    onClick={() => setInput(s)}
-                    style={{
-                      padding:'7px 12px', borderRadius:999, fontSize:'12px',
-                      background:'var(--panel-2)', border:'1px solid var(--line)',
-                      color:'var(--muted)',
-                    }}
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
-            </LiquidGlass>
+              <h1 className="mv-ready-title">{readyGreeting}</h1>
+            </div>
           )}
           {runHere && runBanner && (
             <div
@@ -1748,14 +1826,29 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
               onSend={t => handleSend(t)}
               onStop={handleCancel}
               models={composerModels}
-              defaultModel={activePreset ? `preset:${activePreset.id}` : selectedProvider}
+              defaultModel={activeModelKey}
             onModelChange={key => {
               if (key.startsWith('preset:')) {
                 const preset = presets.find(p => `preset:${p.id}` === key);
                 if (preset) onApplyPreset?.(preset);
                 return;
               }
+              if (key.startsWith('model:')) {
+                const rest = key.slice('model:'.length);
+                const sep = rest.indexOf(':');
+                if (sep > 0) {
+                  void chooseCatalogModel(rest.slice(0, sep), rest.slice(sep + 1));
+                  return;
+                }
+              }
               onProviderChange(key);
+            }}
+            onModelChoice={(key, catalogEffort) => {
+              if (!key.startsWith('model:')) return;
+              const rest = key.slice('model:'.length);
+              const sep = rest.indexOf(':');
+              if (sep <= 0) return;
+              void chooseCatalogModel(rest.slice(0, sep), rest.slice(sep + 1), catalogEffort || undefined);
             }}
             modelMenuFooter={
               onSavePresetRequest ? (
@@ -1794,11 +1887,26 @@ export default function Chat({ sessionId, onAddMcp, ui, providers, selectedProvi
             background="var(--composer-bg)"
             color="var(--composer-ink)"
             menuBackground="var(--composer-menu)"
-            sparkColor="var(--accent)"
-            sparkBoost={1}
+            sparkColor="var(--text)"
+            sparkBoost={0.6}
             width={768}
-            radius={26}
+            radius={32}
           />
+          {/* Workspace file picker lives just under the composer now that the
+              right dock is reserved for usage + reports. */}
+          <div className="mv-composer-tools">
+            <WorkspacePicker
+              sessionId={sessionId}
+              selected={workspacePick}
+              onSelect={setWorkspacePick}
+              onRootChange={setWorkspaceRoot}
+            />
+            {workspaceRoot && (
+              <span className="mv-composer-root mono" title={workspaceRoot}>
+                {workspaceRoot.replace(/^.*[\\/]/, '')}
+              </span>
+            )}
+          </div>
         </div>
       </div>
       {showMcpDialog && (
@@ -2149,7 +2257,7 @@ function ActivityGroup({
   const summary = parts.length > 0 ? parts.join(' · ') : `${items.length} step${items.length === 1 ? '' : 's'}`;
 
   return (
-    <div style={{ padding: compact ? '4px 0 2px' : '8px 0 4px', marginLeft: '44px' }}>
+    <div style={{ padding: compact ? '4px 0 2px' : '8px 0 4px', marginLeft: 0 }}>
       <button
         type="button"
         onClick={() => setOpen(v => !v)}

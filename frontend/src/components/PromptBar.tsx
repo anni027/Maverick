@@ -1,4 +1,5 @@
 import React, {
+  Fragment,
   isValidElement,
   useCallback,
   useEffect,
@@ -11,7 +12,7 @@ import React, {
   type PointerEvent,
   type ReactNode
 } from 'react';
-import { animate, useMotionValue, useMotionValueEvent, useReducedMotion } from 'motion/react';
+import { useReducedMotion } from 'motion/react';
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react';
 import {
   ArrowDown01Icon,
@@ -21,7 +22,6 @@ import {
   ChartLineData01Icon,
   File02Icon,
   Globe02Icon,
-  HelpCircleIcon,
   Mail01Icon,
   Mic01Icon,
   PlusSignIcon,
@@ -49,6 +49,16 @@ export interface PromptBarModel {
   name: string;
   tag?: string;
   description?: string;
+  /** Group heading when models are shown in a grouped catalog. */
+  group?: string;
+  /** Secondary badges shown right-aligned (context size, free, reasoning). */
+  badges?: string[];
+  /** Searchable text (id + provider); defaults to name + tag + description. */
+  search?: string;
+  /** Reasoning tiers this model accepts (`none`…`max`); empty = none. */
+  efforts?: string[];
+  /** Parent provider id (catalog rows) for effort persistence. */
+  providerId?: string;
 }
 
 export interface PromptBarSendDetail {
@@ -73,6 +83,8 @@ export interface PromptBarProps {
   defaultEffort?: string;
   onEffortChange?: (effort: string) => void;
   onModelChange?: (key: string) => void;
+  /** Select a catalog model AND its reasoning tier in one action. */
+  onModelChoice?: (key: string, effort: string) => void;
   busy?: boolean;
   onSend?: (text: string, detail: PromptBarSendDetail) => void;
   onStop?: () => void;
@@ -117,13 +129,28 @@ type Row = {
   name: string;
   description?: string;
   tag?: string;
+  group?: string;
+  search?: string;
+  efforts?: string[];
   icon?: ReactNode | IconSvgElement;
   attach?: boolean;
 };
+
+/// Wire tier → display label for per-model reasoning in the catalog.
+const EFFORT_LABELS: Record<string, string> = {
+  none: 'None',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra',
+  max: 'Max',
+};
+const effortLabelOf = (wire: string): string => EFFORT_LABELS[wire.toLowerCase()] ?? wire;
 type Token = { kind: 'at' | 'slash'; query: string; start: number };
 type Latest = Pick<
   PromptBarProps,
-  'onSend' | 'onStop' | 'onAttach' | 'onDictate' | 'onEffortChange' | 'onModelChange' | 'onRemoveChip'
+  'onSend' | 'onStop' | 'onAttach' | 'onDictate' | 'onEffortChange' | 'onModelChange' | 'onModelChoice' | 'onRemoveChip'
 >;
 type Spark = {
   x: number;
@@ -138,14 +165,7 @@ type Spark = {
 
 interface SendGlyphProps {
   busy: boolean;
-  morphDuration: number;
-  squash: number;
-  tilt: number;
 }
-
-const ARROW_UP = [12, 4.5, 18.5, 11, 14.25, 11, 14.25, 19.5, 9.75, 19.5, 9.75, 11, 5.5, 11];
-const SQUARE = [12, 6, 18, 6, 18, 12, 18, 18, 6, 18, 6, 12, 6, 6];
-const EASE_IN_OUT: [number, number, number, number] = [0.77, 0, 0.175, 1];
 const LINE = 22;
 const EDGE = 11;
 
@@ -177,15 +197,6 @@ const DEFAULT_MODELS: PromptBarModel[] = [
 ];
 const DEFAULT_EFFORTS = ['Low', 'Medium', 'High', 'Extra', 'Max'];
 
-const mix = (a: number, b: number, t: number) => a + (b - a) * t;
-const pathAt = (a: number[], b: number[], t: number) => {
-  let d = '';
-  for (let i = 0; i < a.length; i += 2) {
-    d += `${i ? 'L' : 'M'}${mix(a[i], b[i], t).toFixed(2)} ${mix(a[i + 1], b[i + 1], t).toFixed(2)}`;
-  }
-  return `${d}Z`;
-};
-
 const parseToken = (draft: string): Token | null => {
   const m = /(^|\s)([@/])([\w-]*)$/.exec(draft);
   if (!m) return null;
@@ -210,47 +221,34 @@ const resolveCanvasColor = (value: string): string => {
   return resolved;
 };
 
-function SendGlyph({ busy, morphDuration, squash, tilt }: SendGlyphProps) {
-  const reduce = useReducedMotion();
-  const svgRef = useRef<SVGSVGElement>(null);
-  const pathRef = useRef<SVGPathElement>(null);
-  const dir = useRef(busy ? 1 : -1);
-  const t = useMotionValue(busy ? 1 : 0);
-
-  useEffect(() => {
-    const target = busy ? 1 : 0;
-    dir.current = busy ? 1 : -1;
-    if (t.get() === target) return undefined;
-    const controls = animate(
-      t,
-      target,
-      reduce ? { duration: 0 } : { duration: morphDuration / 1000, ease: EASE_IN_OUT }
-    );
-    return () => controls.stop();
-  }, [busy, morphDuration, reduce, t]);
-
-  useMotionValueEvent(t, 'change', v => {
-    pathRef.current?.setAttribute('d', pathAt(ARROW_UP, SQUARE, v));
-    const goo = reduce ? 0 : Math.sin(v * Math.PI);
-    const sx = 1 - squash * goo;
-    if (svgRef.current) {
-      svgRef.current.style.transform = goo ? `rotate(${dir.current * tilt * goo}deg) scale(${sx}, ${1 / sx})` : '';
-    }
-  });
-
+/**
+ * Send / stop glyph. Instead of an up-arrow, idle shows a crisp enter-key
+ * (↵) badge; busy cross-fades to a stop square. Same circular button shape,
+ * mini scale+fade animation (React Bits style) toggled via `data-busy`.
+ */
+function SendGlyph(_props: SendGlyphProps) {
   return (
-    <svg
-      ref={svgRef}
-      className="prompt-bar__glyph"
-      viewBox="0 0 24 24"
-      aria-hidden="true"
-      fill="currentColor"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinejoin="round"
-    >
-      <path ref={pathRef} d={pathAt(ARROW_UP, SQUARE, t.get())} />
-    </svg>
+    <span className="prompt-bar__glyph-wrap" aria-hidden="true">
+      <svg
+        className="prompt-bar__glyph prompt-bar__glyph--send"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <path d="M19 7v5a3 3 0 0 1-3 3H6" />
+        <path d="M9.5 11.5 6 15l3.5 3.5" />
+      </svg>
+      <svg
+        className="prompt-bar__glyph prompt-bar__glyph--stop"
+        viewBox="0 0 24 24"
+        fill="currentColor"
+      >
+        <rect x="7" y="7" width="10" height="10" rx="2" />
+      </svg>
+    </span>
   );
 }
 
@@ -264,6 +262,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
   defaultEffort = '',
   onEffortChange,
   onModelChange,
+  onModelChoice,
   busy = false,
   onSend,
   onStop,
@@ -286,9 +285,6 @@ const PromptBar: React.FC<PromptBarProps> = ({
   width = 400,
   radius = 16,
   maxRows = 5,
-  morphDuration = 240,
-  squash = 0.12,
-  tilt = 8,
   pressScale = 0.96,
   className = ''
 }) => {
@@ -305,7 +301,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
   const lastOpen = useRef<string | null>(null);
   const dictation = useRef(0);
   const latest = useRef<Latest>({});
-  latest.current = { onSend, onStop, onAttach, onDictate, onEffortChange, onModelChange, onRemoveChip };
+  latest.current = { onSend, onStop, onAttach, onDictate, onEffortChange, onModelChange, onModelChoice, onRemoveChip };
 
   const [innerDraft, setInnerDraft] = useState('');
   const draft = value !== undefined ? value : innerDraft;
@@ -317,7 +313,24 @@ const PromptBar: React.FC<PromptBarProps> = ({
   const [modelKey, setModelKey] = useState(defaultModel);
   const [plusOpen, setPlusOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
+  const [modelQuery, setModelQuery] = useState('');
   const [effortOpen, setEffortOpen] = useState(false);
+  const modelSearchRef = useRef<HTMLInputElement>(null);
+  // Anchor the dropdown to the button that opened it: store the trigger's
+  // left edge relative to the bar root so the menu opens straight below it.
+  const modelBtnRef = useRef<HTMLButtonElement>(null);
+  const effortBtnRef = useRef<HTMLButtonElement>(null);
+  const [anchorLeft, setAnchorLeft] = useState<number | null>(null);
+  const [anchorFlip, setAnchorFlip] = useState(false);
+  // The model row clicked in the catalog: it expands inline to show that
+  // model's reasoning levels (a slider/stepper) before the menu closes.
+  const [expandedModel, setExpandedModel] = useState<string | null>(null);
+  // Two-step pick: after choosing a model with reasoning tiers, the compact
+  // effort popover opens for THAT model (its own tier list, not the previous
+  // model's), letting you pick the reasoning level right after.
+  const [effortTiers, setEffortTiers] = useState<string[] | null>(null);
+  const [effortModelName, setEffortModelName] = useState<string | null>(null);
+  const [effortModelKey, setEffortModelKey] = useState<string | null>(null);
   const [effortIndex, setEffortIndex] = useState(() => {
     const i = efforts.indexOf(defaultEffort);
     return i >= 0 ? i : Math.max(0, Math.floor((efforts.length - 1) / 2));
@@ -328,12 +341,25 @@ const PromptBar: React.FC<PromptBarProps> = ({
     setModelKey(defaultModel);
   }, [defaultModel]);
   useEffect(() => {
+    // While the model's reasoning popover is open, the active tier list is
+    // THAT model's own (raw wire tiers). Syncing against the host's older —
+    // often shorter — label list is what snapped the slider straight back
+    // the moment you dragged it to Max.
+    if (effortOpen && effortTiers) {
+      const tiers = effortTiers;
+      setEffortIndex(prev => {
+        const i = tiers.findIndex(w => effortLabelOf(w) === defaultEffort);
+        if (i >= 0) return i;
+        return Math.max(0, Math.min(prev, tiers.length - 1));
+      });
+      return;
+    }
     setEffortIndex(prev => {
       const i = efforts.indexOf(defaultEffort);
       if (i >= 0) return i;
       return Math.max(0, Math.min(prev, efforts.length - 1));
     });
-  }, [efforts, defaultEffort]);
+  }, [efforts, defaultEffort, effortTiers, effortOpen]);
   const [dismissed, setDismissed] = useState(false);
   const [active, setActive] = useState(0);
   const [listening, setListening] = useState(false);
@@ -349,11 +375,19 @@ const PromptBar: React.FC<PromptBarProps> = ({
       ? rawToken
       : null;
   const open = plusOpen ? 'at' : (token?.kind ?? (modelOpen ? 'model' : effortOpen ? 'effort' : null));
-  const query = plusOpen ? '' : (token?.query ?? '');
+  const query = plusOpen ? '' : (modelOpen ? modelQuery : (token?.query ?? ''));
   const list = useMemo<Row[]>(() => {
     if (open === 'at') return sources.filter(s => s.name.toLowerCase().includes(query));
     if (open === 'slash') return commands.filter(c => c.name.replace(/^\//, '').toLowerCase().startsWith(query));
-    if (open === 'model') return models;
+    if (open === 'model') {
+      const q = query.trim().toLowerCase();
+      if (!q) return models;
+      return models.filter(m =>
+        `${m.name} ${m.tag ?? ''} ${m.description ?? ''} ${m.group ?? ''} ${m.search ?? ''}`
+          .toLowerCase()
+          .includes(q),
+      );
+    }
     return [];
   }, [open, query, sources, commands, models]);
   const cursor = Math.min(active, Math.max(0, list.length - 1));
@@ -361,12 +395,57 @@ const PromptBar: React.FC<PromptBarProps> = ({
   const armed = busy || canSend;
   const level = efforts[effortIndex] ?? '';
   const maxed = efforts.length > 1 && effortIndex === efforts.length - 1;
+  const activeTiers = effortOpen && effortTiers ? effortTiers : efforts;
+  const activeEffortIdx = Math.min(effortIndex, Math.max(0, activeTiers.length - 1));
+  const menuLevel = activeTiers[activeEffortIdx] ?? '';
 
   const focusInput = () => inputRef.current?.focus({ preventScroll: true });
   const closeMenus = useCallback(() => {
     setPlusOpen(false);
     setModelOpen(false);
+    setModelQuery('');
     setEffortOpen(false);
+    setEffortTiers(null);
+    setEffortModelName(null);
+    setEffortModelKey(null);
+  }, []);
+
+  // Focus the search field inside the model catalog when it opens.
+  useEffect(() => {
+    if (!modelOpen) return;
+    const id = window.setTimeout(() => modelSearchRef.current?.focus(), 30);
+    return () => window.clearTimeout(id);
+  }, [modelOpen]);
+
+  // Anchor the menu under its trigger button (falls back to the root's left
+  // edge when the trigger isn't mounted yet). Clamp so the dropdown never
+  // spills off the right edge of the viewport, and flip it UPWARD when the
+  // composer sits near the bottom (after a prompt is sent it leaves the
+  // vertical centre, so a downward menu would fall off-screen).
+  const anchorTo = useCallback((el: HTMLElement | null, menuWidth: number, menuHeight: number) => {
+    const root = rootRef.current;
+    if (!el || !root) {
+      setAnchorLeft(null);
+      setAnchorFlip(false);
+      return;
+    }
+    const r = root.getBoundingClientRect();
+    const b = el.getBoundingClientRect();
+    // Clamp to the CHAT CARD, not the window: the right dock sits between the
+    // chat card and the window edge, so a window-based clamp let the menu run
+    // into (and get clipped by) the Workspace/Agents panel.
+    const card = (root.closest('.mv-chat-card') as HTMLElement | null) ?? document.documentElement;
+    const cr = card.getBoundingClientRect();
+    const leftLimit = Math.max(0, cr.left + 10 - r.left);
+    const rightLimit = Math.max(leftLimit, Math.min(window.innerWidth - 12, cr.right - 10) - r.left);
+    const desired = b.left - r.left;
+    const maxLeft = Math.max(leftLimit, rightLimit - menuWidth);
+    setAnchorLeft(Math.round(Math.min(Math.max(desired, leftLimit), maxLeft)));
+    const spaceBelow = window.innerHeight - b.bottom;
+    const spaceAbove = b.top;
+    // Flip up only when it doesn't fit below AND above is the roomier side —
+    // i.e. once the composer has left the vertical centre for the bottom.
+    setAnchorFlip(spaceBelow < menuHeight + 16 && spaceAbove >= spaceBelow);
   }, []);
 
   useLayoutEffect(() => {
@@ -404,10 +483,14 @@ const PromptBar: React.FC<PromptBarProps> = ({
   useLayoutEffect(() => {
     const el = inputRef.current;
     if (!el) return;
-    el.style.height = '0px';
+    // Grow with content up to `maxRows`, then scroll. The pill stays a pill
+    // at one line and widens vertically into a rounded block as text wraps.
+    el.style.height = 'auto';
     const max = LINE * maxRows;
-    el.style.height = `${Math.min(el.scrollHeight, max)}px`;
-    el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
+    const next = Math.min(el.scrollHeight, max);
+    el.style.height = `${next}px`;
+    el.style.overflowY = el.scrollHeight > max + 1 ? 'auto' : 'hidden';
+    el.dataset.wrapped = el.scrollHeight > LINE + 1 ? 'true' : undefined;
   }, [draft, maxRows]);
 
   useEffect(
@@ -516,15 +599,22 @@ const PromptBar: React.FC<PromptBarProps> = ({
   }, [maxed, reduce, sparkColor]);
 
   const setEffort = (i: number) => {
-    const next = Math.max(0, Math.min(efforts.length - 1, i));
+    const tiers = effortOpen && effortTiers ? effortTiers : efforts;
+    const next = Math.max(0, Math.min(tiers.length - 1, i));
     if (next === effortIndex) return;
     setEffortIndex(next);
-    latest.current.onEffortChange?.(efforts[next]);
+    const wire = tiers[next];
+    latest.current.onEffortChange?.(effortLabelOf(wire));
+    // When the popover belongs to a just-picked catalog model, commit the
+    // model + effort together so the host persists the pair.
+    if (effortModelKey != null && effortTiers) {
+      latest.current.onModelChoice?.(effortModelKey, wire);
+    }
   };
   const effortFromPointer = (e: PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const k = (e.clientX - rect.left - EDGE) / Math.max(1, rect.width - 2 * EDGE);
-    setEffort(Math.round(k * (efforts.length - 1)));
+    setEffort(Math.round(k * (activeTiers.length - 1)));
   };
   const onEffortKey = (e: KeyboardEvent<HTMLDivElement>) => {
     const step =
@@ -537,21 +627,47 @@ const PromptBar: React.FC<PromptBarProps> = ({
       setEffort(0);
     } else if (e.key === 'End') {
       e.preventDefault();
-      setEffort(efforts.length - 1);
+      setEffort(activeTiers.length - 1);
     } else if (e.key === 'Escape') {
+      e.preventDefault();
       setEffortOpen(false);
+      setEffortTiers(null);
+      setEffortModelName(null);
+      setEffortModelKey(null);
       focusInput();
     }
   };
-  const stepAt = (i: number) => `calc(${EDGE}px + (100% - ${EDGE * 2}px) * ${i / Math.max(1, efforts.length - 1)})`;
-  const fillAt = (i: number) => (i === efforts.length - 1 ? '100%' : `calc(${stepAt(i)} + 7px)`);
+  const stepAt = (i: number) => `calc(${EDGE}px + (100% - ${EDGE * 2}px) * ${i / Math.max(1, activeTiers.length - 1)})`;
+  const fillAt = (i: number) => (i === activeTiers.length - 1 ? '100%' : `calc(${stepAt(i)} + 7px)`);
+
+  // Reasoning tier selection for an expanded catalog row. Updates the model's
+  // effort immediately (the host persists it per model) and keeps the row open
+  // so the user can fine-tune before closing.
+  const pickCatalogEffort = (row: Row, effort: string) => {
+    latest.current.onModelChoice?.(row.key, effort);
+  };
 
   const pick = (row: Row) => {
     if (open === 'model') {
       setModelKey(row.key);
       setModelOpen(false);
+      setExpandedModel(null);
+      setModelQuery('');
       latest.current.onModelChange?.(row.key);
-      focusInput();
+      const tiers = row.efforts ?? [];
+      if (tiers.length > 1) {
+        // Step 2: reasoning popover for the model just selected, anchored to
+        // the effort chip on the bar. No close-focus so the popover stays open.
+        setEffortTiers(tiers);
+        setEffortModelName(row.name);
+        setEffortModelKey(row.key);
+        const idx = Math.max(0, tiers.findIndex(e => effortLabelOf(e) === level));
+        setEffortIndex(idx);
+        anchorTo(effortBtnRef.current, 300, 260);
+        setEffortOpen(true);
+      } else {
+        focusInput();
+      }
       return;
     }
     const head = token ? draft.slice(0, token.start) : draft;
@@ -638,7 +754,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
   return (
     <div
       ref={rootRef}
-      className={`prompt-bar liquid-glass${className ? ` ${className}` : ''}`}
+      className={`prompt-bar${className ? ` ${className}` : ''}`}
       data-busy={busy ? '' : undefined}
       data-max={maxed ? '' : undefined}
       style={
@@ -661,40 +777,45 @@ const PromptBar: React.FC<PromptBarProps> = ({
             open === 'at' ? 'Sources' : open === 'slash' ? 'Commands' : open === 'model' ? 'Models' : 'Thinking level'
           }
           data-kind={open}
+          style={open === 'model' || open === 'effort'
+            ? {
+                left: anchorLeft == null ? undefined : `${anchorLeft}px`,
+                right: 'auto',
+                // Flip above the trigger when the composer is low on screen.
+                ...(anchorFlip
+                  ? { bottom: 'calc(100% + 8px)', top: 'auto', transformOrigin: 'bottom left' }
+                  : { top: 'calc(100% + 8px)', bottom: 'auto', transformOrigin: 'top left' }),
+                ...(open === 'effort' ? { width: '300px' } : {}),
+              }
+            : undefined}
         >
           {open === 'effort' ? (
             <>
               <div className="prompt-bar__effort-head">
-                <span className="prompt-bar__effort-title">Thinking level</span>
-                <span className="prompt-bar__effort-level">{level}</span>
-                <span className="prompt-bar__effort-help" title="Higher thinking levels reason longer before answering">
-                  <HugeiconsIcon icon={HelpCircleIcon} size={14} strokeWidth={1.8} />
+                <span className="prompt-bar__effort-title" title="Higher reasoning levels think longer before answering">
+                  <HugeiconsIcon icon={SparklesIcon} size={13} strokeWidth={2} />
                 </span>
-              </div>
-              <div className="prompt-bar__thinking-stepper" role="group" aria-label="Thinking level stepper">
+                <div className="prompt-bar__effort-headtext">
+                  <span className="prompt-bar__effort-level" aria-live="polite">{level || effortLabelOf(efforts[0] ?? '')}</span>
+                  {effortModelName && (
+                    <span className="prompt-bar__effort-model mono" title={effortModelName}>
+                      {effortModelName}
+                    </span>
+                  )}
+                </div>
                 <button
                   type="button"
-                  className="prompt-bar__step-btn"
-                  onClick={() => setEffort(effortIndex - 1)}
-                  disabled={effortIndex === 0}
-                  aria-label="Thinking level: less"
+                  className="prompt-bar__effort-help"
+                  title="Reset reasoning level"
+                  aria-label="Reset reasoning level"
+                  onMouseDown={e => e.preventDefault()}
+                  onClick={() => setEffort(0)}
                 >
-                  −
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                    <path d="M3 3v5h5" />
+                  </svg>
                 </button>
-                <span className="prompt-bar__thinking-level" aria-live="polite">{level}</span>
-                <button
-                  type="button"
-                  className="prompt-bar__step-btn"
-                  onClick={() => setEffort(effortIndex + 1)}
-                  disabled={effortIndex === efforts.length - 1}
-                  aria-label="Thinking level: more"
-                >
-                  +
-                </button>
-              </div>
-              <div className="prompt-bar__effort-ends">
-                <span>Faster</span>
-                <span>Smarter</span>
               </div>
               <div
                 className="prompt-bar__effort-track"
@@ -702,11 +823,11 @@ const PromptBar: React.FC<PromptBarProps> = ({
                 tabIndex={0}
                 aria-label="Thinking level"
                 aria-valuemin={0}
-                aria-valuemax={efforts.length - 1}
-                aria-valuenow={effortIndex}
-                aria-valuetext={level}
+                aria-valuemax={activeTiers.length - 1}
+                aria-valuenow={activeEffortIdx}
+                aria-valuetext={menuLevel}
                 style={
-                  { '--pb-effort-x': stepAt(effortIndex), '--pb-effort-fill': fillAt(effortIndex) } as CSSProperties
+                  { '--pb-effort-x': stepAt(activeEffortIdx), '--pb-effort-fill': fillAt(activeEffortIdx) } as CSSProperties
                 }
                 onPointerDown={e => {
                   if (e.button !== 0) return;
@@ -722,42 +843,205 @@ const PromptBar: React.FC<PromptBarProps> = ({
                 onKeyDown={onEffortKey}
               >
                 <span className="prompt-bar__effort-fill" />
-                {efforts.map((label, i) => (
+                {activeTiers.map((label, i) => (
                   <i key={label} className="prompt-bar__effort-dot" style={{ left: stepAt(i) }} />
                 ))}
                 <span className="prompt-bar__effort-thumb" />
               </div>
+              <div className="prompt-bar__effort-ends">
+                {activeTiers.map((t, i) => (
+                  <span key={t} data-on={i === activeEffortIdx ? '' : undefined}>{effortLabelOf(t)}</span>
+                ))}
+              </div>
             </>
           ) : (
             <>
-              <span ref={glowRef} className="prompt-bar__glow" aria-hidden="true" />
-              {list.map((row, i) => (
-                <button
-                  key={row.key}
-                  ref={el => {
-                    rowRefs.current[i] = el;
-                  }}
-                  type="button"
-                  role="option"
-                  aria-selected={i === cursor}
-                  className="prompt-bar__row"
-                  onMouseDown={e => e.preventDefault()}
-                  onPointerEnter={() => setActive(i)}
-                  onClick={() => pick(row)}
-                >
-                  {open === 'at' ? <span className="prompt-bar__row-icon">{renderIcon(row.icon, 15)}</span> : null}
-                  <span className="prompt-bar__row-name">{row.name}</span>
-                  {row.description ? <span className="prompt-bar__row-desc">{row.description}</span> : null}
-                  {open === 'model' ? (
-                    <>
-                      <span className="prompt-bar__row-tag">{row.tag}</span>
-                      <span className="prompt-bar__row-check" data-on={row.key === model?.key ? '' : undefined}>
-                        <HugeiconsIcon icon={Tick02Icon} size={13} strokeWidth={2.5} />
+              {open === 'model' && (
+                <div className="prompt-bar__model-search">
+                  {/* Current model details: which provider + model is active,
+                      and what it supports, before you pick another. */}
+                  <div className="prompt-bar__model-current">
+                    <span className="prompt-bar__model-current-dot" aria-hidden="true" />
+                    <div className="prompt-bar__model-current-text">
+                      <span className="prompt-bar__model-current-provider mono">
+                        {model?.group ?? 'Provider'}
                       </span>
-                    </>
-                  ) : null}
-                </button>
-              ))}
+                      <span className="prompt-bar__model-current-name mono">{model?.name ?? 'model'}</span>
+                    </div>
+                    {model?.tag && (
+                      <span className="prompt-bar__model-current-tag mono">{model.tag}</span>
+                    )}
+                    {(model?.efforts?.length ?? 0) > 1 && (
+                      <span className="prompt-bar__model-current-tag mono" title="Reasoning effort levels">
+                        {level || effortLabelOf(model!.efforts![0])}
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    ref={modelSearchRef}
+                    className="prompt-bar__model-search-input"
+                    value={modelQuery}
+                    onChange={e => {
+                      setModelQuery(e.target.value);
+                      setActive(0);
+                    }}
+                    onKeyDown={e => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setModelOpen(false);
+                        setModelQuery('');
+                        focusInput();
+                      } else if (e.key === 'Enter' && list[cursor]) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        pick(list[cursor]);
+                      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setActive(i => (i + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % Math.max(1, list.length));
+                      }
+                    }}
+                    placeholder="Search models or providers…"
+                    aria-label="Search models"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </div>
+              )}
+              {/* The cursor glow pill is positioned from row offsets, which
+                  go stale inside the model list's scroll container and leave a
+                  dark slab over the wrong rows — the model catalog uses each
+                  row's own hover/selected background instead. */}
+              {open !== 'model' && (
+                <span ref={glowRef} className="prompt-bar__glow" aria-hidden="true" />
+              )}
+              <div className={open === 'model' ? 'prompt-bar__model-list' : undefined}>
+                {list.map((row, i) => {
+                  const prev = list[i - 1];
+                  const showGroup = open === 'model' && !!row.group && row.group !== prev?.group;
+                  const rowEfforts = row.efforts ?? [];
+                  const expanded = open === 'model' && expandedModel === row.key && rowEfforts.length > 1;
+                  const rowEffortIndex = expanded
+                    ? Math.max(0, rowEfforts.findIndex(e => e === level || effortLabelOf(e) === level))
+                    : 0;
+                  const rowEffortValue = rowEfforts[rowEffortIndex] ?? '';
+                  const rowEffortLabel = rowEfforts.length
+                    ? effortLabelOf(rowEffortValue)
+                    : '';
+                  const isSelected = row.key === model?.key;
+                  return (
+                    <Fragment key={row.key}>
+                      {showGroup && (
+                        <div className="prompt-bar__group-label mono">{row.group}</div>
+                      )}
+                      <button
+                        ref={el => {
+                          rowRefs.current[i] = el;
+                        }}
+                        type="button"
+                        role="option"
+                        aria-selected={i === cursor}
+                        aria-expanded={expanded || undefined}
+                        className={`prompt-bar__row${expanded ? ' prompt-bar__row--expanded' : ''}`}
+                        onMouseDown={e => e.preventDefault()}
+                        onPointerEnter={() => setActive(i)}
+                        onClick={() => pick(row)}
+                      >
+                        {open === 'at' ? <span className="prompt-bar__row-icon">{renderIcon(row.icon, 15)}</span> : null}
+                        <span className="prompt-bar__row-name">{row.name}</span>
+                        {row.description ? <span className="prompt-bar__row-desc">{row.description}</span> : null}
+                        {open === 'model' ? (
+                          <>
+                            {rowEfforts.length > 1 && (
+                              <span className="prompt-bar__row-effort-chip">
+                                {expanded ? rowEffortLabel : isSelected ? level : rowEfforts.length + ' levels'}
+                              </span>
+                            )}
+                            <span className="prompt-bar__row-tag">{row.tag}</span>
+                            <span className="prompt-bar__row-check" data-on={isSelected ? '' : undefined}>
+                              <HugeiconsIcon icon={Tick02Icon} size={13} strokeWidth={2.5} />
+                            </span>
+                          </>
+                        ) : null}
+                      </button>
+                      {expanded && (
+                        <div
+                          className="prompt-bar__model-effort"
+                          role="group"
+                          aria-label={`Reasoning level for ${row.name}`}
+                          onMouseDown={e => e.preventDefault()}
+                        >
+                          <div className="prompt-bar__model-effort-head">
+                            <span className="mono">Reasoning</span>
+                            <span className="prompt-bar__model-effort-level mono">{rowEffortLabel}</span>
+                            <div className="prompt-bar__model-effort-steps">
+                              <button
+                                type="button"
+                                className="prompt-bar__step-btn"
+                                aria-label="Lower reasoning level"
+                                disabled={rowEffortIndex <= 0}
+                                onMouseDown={e => e.preventDefault()}
+                                onClick={() =>
+                                  pickCatalogEffort(row, rowEfforts[Math.max(0, rowEffortIndex - 1)] ?? '')
+                                }
+                              >
+                                −
+                              </button>
+                              <button
+                                type="button"
+                                className="prompt-bar__step-btn"
+                                aria-label="Raise reasoning level"
+                                disabled={rowEffortIndex >= rowEfforts.length - 1}
+                                onMouseDown={e => e.preventDefault()}
+                                onClick={() =>
+                                  pickCatalogEffort(
+                                    row,
+                                    rowEfforts[Math.min(rowEfforts.length - 1, rowEffortIndex + 1)] ?? '',
+                                  )
+                                }
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                          <input
+                            type="range"
+                            className="prompt-bar__model-effort-range"
+                            min={0}
+                            max={Math.max(0, rowEfforts.length - 1)}
+                            step={1}
+                            value={rowEffortIndex}
+                            aria-label={`Reasoning level for ${row.name}`}
+                            onMouseDown={e => e.preventDefault()}
+                            onChange={e => {
+                              const next = rowEfforts[Number(e.target.value)] ?? '';
+                              pickCatalogEffort(row, next);
+                            }}
+                          />
+                          <div className="prompt-bar__model-effort-ends mono">
+                            <span>{effortLabelOf(rowEfforts[0] ?? '')}</span>
+                            <span>{effortLabelOf(rowEfforts[rowEfforts.length - 1] ?? '')}</span>
+                          </div>
+                          <button
+                            type="button"
+                            className="prompt-bar__model-effort-done"
+                            onMouseDown={e => e.preventDefault()}
+                            onClick={() => {
+                              setModelKey(row.key);
+                              setModelOpen(false);
+                              setExpandedModel(null);
+                              latest.current.onModelChange?.(row.key);
+                              focusInput();
+                            }}
+                          >
+                            Use {row.name} · {rowEffortLabel}
+                          </button>
+                        </div>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </div>
               {list.length === 0 ? <div className="prompt-bar__empty">No matches for “{query}”</div> : null}
               {open === 'model' && modelMenuFooter ? (
                 <div className="prompt-bar__menu-footer">{modelMenuFooter}</div>
@@ -771,10 +1055,18 @@ const PromptBar: React.FC<PromptBarProps> = ({
         className="prompt-bar__field"
         role="presentation"
         data-max={maxed ? '' : undefined}
+        data-multiline={draft.includes('\n') || draft.length > 46 ? '' : undefined}
         onPointerDown={e => {
           if (e.target === e.currentTarget || e.target === inputRef.current) closeMenus();
         }}
-        onClick={focusInput}
+        onClick={e => {
+          // Only blank-field clicks focus the textarea. Clicking a picker or
+          // button inside the pill must not steal focus — focusing the input
+          // fires its onFocus={closeMenus} and would slam the menu shut.
+          const t = e.target as HTMLElement;
+          if (t.closest('button, input, textarea, select, a, [role="button"]')) return;
+          focusInput();
+        }}
       >
         <canvas ref={sparkRef} className="prompt-bar__sparks" aria-hidden="true" />
         {chips
@@ -816,25 +1108,6 @@ const PromptBar: React.FC<PromptBarProps> = ({
               </div>
             ) : null}
 
-        <textarea
-          ref={inputRef}
-          className="prompt-bar__input"
-          rows={1}
-          value={draft}
-          placeholder={listening ? 'Listening…' : placeholder}
-          aria-label="Prompt"
-          onChange={e => {
-            setDraft(e.target.value);
-            typing.current.energy = Math.min(1.6, typing.current.energy + 0.22);
-            typing.current.strokes = Math.min(4, typing.current.strokes + 1);
-            setDismissed(false);
-            closeMenus();
-            setActive(0);
-          }}
-          onFocus={closeMenus}
-          onKeyDown={onKeyDown}
-        />
-
         <div className="prompt-bar__bar">
           {leftSlot ??
             (showPlus ? (
@@ -856,8 +1129,27 @@ const PromptBar: React.FC<PromptBarProps> = ({
                 <HugeiconsIcon icon={PlusSignIcon} size={16} strokeWidth={2} />
               </button>
             ) : null)}
+          <textarea
+            ref={inputRef}
+            className="prompt-bar__input"
+            rows={1}
+            value={draft}
+            placeholder={listening ? 'Listening…' : placeholder}
+            aria-label="Prompt"
+            onChange={e => {
+              setDraft(e.target.value);
+              typing.current.energy = Math.min(1.6, typing.current.energy + 0.22);
+              typing.current.strokes = Math.min(4, typing.current.strokes + 1);
+              setDismissed(false);
+              closeMenus();
+              setActive(0);
+            }}
+            onFocus={closeMenus}
+            onKeyDown={onKeyDown}
+          />
           {models.length > 0 ? (
             <button
+              ref={modelBtnRef}
               type="button"
               className="prompt-bar__pick"
               aria-label="Choose model"
@@ -865,11 +1157,17 @@ const PromptBar: React.FC<PromptBarProps> = ({
               data-on={modelOpen ? '' : undefined}
               onMouseDown={e => e.preventDefault()}
               onClick={() => {
+                const next = !modelOpen;
                 setPlusOpen(false);
                 setEffortOpen(false);
                 setActive(Math.max(0, models.indexOf(model)));
-                setModelOpen(v => !v);
-                focusInput();
+                setExpandedModel(null);
+                setModelQuery('');
+                setEffortTiers(null);
+                setEffortModelName(null);
+                setEffortModelKey(null);
+                if (next) anchorTo(modelBtnRef.current, 480, 540);
+                setModelOpen(next);
               }}
             >
               <span>{model.name}</span>
@@ -878,6 +1176,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
           ) : null}
           {efforts.length > 0 ? (
             <button
+              ref={effortBtnRef}
               type="button"
               className="prompt-bar__pick"
               aria-label="Choose thinking level"
@@ -886,10 +1185,18 @@ const PromptBar: React.FC<PromptBarProps> = ({
               data-max={maxed ? '' : undefined}
               onMouseDown={e => e.preventDefault()}
               onClick={() => {
+                const next = !effortOpen;
                 setPlusOpen(false);
                 setModelOpen(false);
-                setEffortOpen(v => !v);
-                focusInput();
+                if (next) {
+                  // Opened directly from the chip: use the host's current
+                  // model tiers, not a previously picked model's pending list.
+                  setEffortTiers(null);
+                  setEffortModelName(null);
+                  setEffortModelKey(null);
+                  anchorTo(effortBtnRef.current, 300, 260);
+                }
+                setEffortOpen(next);
               }}
             >
               <HugeiconsIcon icon={SparklesIcon} size={13} strokeWidth={2} />
@@ -935,7 +1242,7 @@ const PromptBar: React.FC<PromptBarProps> = ({
               else send();
             }}
           >
-            <SendGlyph busy={busy} morphDuration={morphDuration} squash={squash} tilt={tilt} />
+            <SendGlyph busy={busy} />
           </button>
         </div>
       </div>
@@ -944,3 +1251,6 @@ const PromptBar: React.FC<PromptBarProps> = ({
 };
 
 export default PromptBar;
+
+
+

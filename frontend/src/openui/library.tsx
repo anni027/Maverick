@@ -24,7 +24,7 @@ import {
 import { z } from 'zod';
 import React from 'react';
 import MarkdownRenderer from '../components/MarkdownRenderer';
-import { EMAIL_DRAFT_PROMPT_SECTION } from './email-drafts';
+import { EMAIL_DRAFT_PROMPT_SECTION } from './email-routing';
 
 export type { ActionEvent };
 

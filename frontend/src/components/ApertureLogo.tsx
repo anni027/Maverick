@@ -1,4 +1,4 @@
-/// Aperture brand mark — seven gradient blades on a black tile.
+/// Aperture brand mark — seven gradient blades, standing on their own (no tile).
 /// `animated` spins the blade group (in-flight indicator); static otherwise.
 /// Reduced-motion users get a static mark (see index.css media query).
 
@@ -30,27 +30,5 @@ export default function ApertureLogo({ size = 24, animated = false, className }:
         ))}
       </g>
     </svg>
-  );
-}
-
-/// Aperture on a quiet rounded tile — avatar/sidebar brand usage.
-export function ApertureTile({ size = 28, animated = false }: { size?: number; animated?: boolean }) {
-  return (
-    <div
-      style={{
-        width: size,
-        height: size,
-        flexShrink: 0,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        background: 'var(--panel)',
-        border: '1px solid var(--line)',
-        borderRadius: '50%',
-        padding: Math.round(size * 0.16),
-      }}
-    >
-      <ApertureLogo size={size - Math.round(size * 0.32)} animated={animated} />
-    </div>
   );
 }

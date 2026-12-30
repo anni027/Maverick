@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Maverick - UI preview</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: #0b0b0d;
+    color: #f5f5f6;
+    font-family: Inter, system-ui, -apple-system, Segoe UI, sans-serif;
+  }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 28px 20px 48px; }
+  h1 { font-size: 22px; font-weight: 650; letter-spacing: -0.02em; margin: 0 0 6px; }
+  p { color: #a8aab2; font-size: 14px; line-height: 1.6; margin: 0 0 22px; }
+  h2 { font-size: 14px; font-weight: 600; color: #f5f5f6; margin: 28px 0 12px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  figure { margin: 0; }
+  img {
+    width: 100%;
+    display: block;
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 18px;
+    background: #111;
+  }
+  figcaption {
+    margin-top: 10px;
+    font-size: 12px;
+    color: #8e9096;
+    font-family: ui-monospace, SFMono-Regular, monospace;
+  }
+  @media (max-width: 860px) { .row { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Maverick - UI preview</h1>
+    <p>
+      Minimal black &amp; white redesign: a slim icon-only rail that expands into an
+      inline, ChatGPT-style sidebar (New chat, Chats, Workspace, Agents, Settings,
+      searchable Recents, and the local Operator card at the bottom-left). The
+      sidebar pushes the chat narrower instead of overlaying it. Workspace,
+      subagent orchestration and agent-created files live in the opt-in right dock.
+      Snapshots use sample fixtures.
+    </p>
+
+    <h2>Home - light &amp; dark</h2>
+    <div class="row">
+      <figure>
+        <img src="maverick-ui-light.png" alt="Maverick light home screen" />
+        <figcaption>Light - white canvas, icon rail, “Ready when you are.”, pill composer</figcaption>
+      </figure>
+      <figure>
+        <img src="maverick-ui-dark.png" alt="Maverick dark home screen" />
+        <figcaption>Dark - black canvas, same layout</figcaption>
+      </figure>
+    </div>
+
+    <h2>Sidebar - inline, pushes the chat</h2>
+    <div class="row">
+      <figure>
+        <img src="maverick-ui-sessions.png" alt="Maverick inline sidebar light" />
+        <figcaption>Light - opened from the Maverick logo; chat reflows narrower</figcaption>
+      </figure>
+      <figure>
+        <img src="maverick-ui-sessions-dark.png" alt="Maverick inline sidebar dark" />
+        <figcaption>Dark - same sidebar on black glass</figcaption>
+      </figure>
+    </div>
+
+    <h2>Conversation - light &amp; dark</h2>
+    <div class="row">
+      <figure>
+        <img src="maverick-ui-chat.png" alt="Maverick light conversation" />
+        <figcaption>Light - gray user pills, plain assistant text</figcaption>
+      </figure>
+      <figure>
+        <img src="maverick-ui-chat-dark.png" alt="Maverick dark conversation" />
+        <figcaption>Dark - same conversation on black</figcaption>
+      </figure>
+    </div>
+
+    <h2>Composer - model menu &amp; reasoning slider</h2>
+    <div class="row">
+      <figure>
+        <img src="maverick-ui-model-menu-fixed.png" alt="Maverick model menu" />
+        <figcaption>Model catalog - wider menu, larger rows, subtle hover</figcaption>
+      </figure>
+      <figure>
+        <img src="maverick-ui-menu-inbounds-bottom.png" alt="Maverick model menu opening upward" />
+        <figcaption>After sending - menu flips up and stays inside the chat card</figcaption>
+      </figure>
+      <figure>
+        <img src="maverick-ui-effort-max-fixed.png" alt="Maverick reasoning slider at max" />
+        <figcaption>Reasoning levels - draggable to Max without snapping back</figcaption>
+      </figure>
+      <figure>
+        <img src="maverick-ui-slider-inbounds.png" alt="Maverick reasoning slider thumb in bounds" />
+        <figcaption>Slider thumb - centred and never overflows the track</figcaption>
+      </figure>
+    </div>
+
+    <h2>Right dock - workspace, subagents &amp; orchestration</h2>
+    <div class="row">
+      <figure>
+        <img src="maverick-ui-workspace.png" alt="Maverick workspace dock" />
+        <figcaption>Workspace tab - URL/path input, recents, created by agents, file tree</figcaption>
+      </figure>
+      <figure>
+        <img src="maverick-ui-subagents.png" alt="Maverick subagent cards" />
+        <figcaption>Subagent cards - live runs in the conversation</figcaption>
+      </figure>
+    </div>
+    <div class="row" style="margin-top:18px">
+      <figure>
+        <img src="maverick-ui-orchestration.png" alt="Maverick orchestration dock light" />
+        <figcaption>Agents tab - concurrency cap, token/cost telemetry, per-agent limits</figcaption>
+      </figure>
+      <figure>
+        <img src="maverick-ui-orchestration-dark.png" alt="Maverick orchestration dock dark" />
+        <figcaption>Agents tab - dark</figcaption>
+      </figure>
+    </div>
+  </div>
+</body>
+</html>
